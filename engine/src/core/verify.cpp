@@ -193,16 +193,16 @@ inline bool g_qdedup() { static const bool on = [] { const char* v = std::getenv
 // outputs); STRATA_MMVQ_IL=0 keeps native_mmvq's multi-column kernels
 inline bool g_mmvq_il() { static const bool on = [] { const char* v = std::getenv("STRATA_MMVQ_IL"); return v == nullptr || v[0] != '0'; }(); return on; }
 // STRATA_SELECT_LONG=1 (opt-in): a window graph past select_long_at() cells takes the long-context QSA select
-// (qsa_block_topk_long's multi-CTA top-k through topk_scratch_, qsa_block_scores_long's shuffle-free decode scorer;
-// both compute capability 6.x by default, the same ids and score bits).  Each costs ~6 more kernels a call, which only
-// a longer context pays back (4x GP100: 0.5 ms a window more at 1K, even at 30K, 4.0-4.7 ms less at 300K), so the
-// verifier keeps a second set of window graphs for it.  Off: no scratch, no second graphs.
+// (qsa_block_topk_long's multi-CTA top-k through topk_scratch_, qsa_block_scores_long's shuffle-free decode scorer
+// in experimental SM60 builds; the same ids and score bits). The top-k also runs on Ada in a regular CUDA build.
+// The additional launches only pay back at long context (4x GP100: 0.5 ms a window more at 1K, even at 30K,
+// 4.0-4.7 ms less at 300K), so the verifier keeps a second set of graphs. Off: no scratch, no second graphs.
 inline bool select_long_on() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_SELECT_LONG");
         if (v == nullptr || v[0] != '1') return false;
         if (strata::kernels::qsa_topk_multi_scratch_ints(1) <= 0) {   // a build without the multi-CTA kernels: no second graphs
-            std::fprintf(stderr, "strata verify: STRATA_SELECT_LONG=1 needs the CUDA build with STRATA_EXPERIMENTAL_SM60; "
+            std::fprintf(stderr, "strata verify: STRATA_SELECT_LONG=1 needs a CUDA build; "
                                  "ignored\n");
             return false;
         }

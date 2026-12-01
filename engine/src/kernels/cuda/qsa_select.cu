@@ -1715,9 +1715,12 @@ __global__ void __launch_bounds__(DX_T) block_scores_dx_kernel(const float* __re
     }
 }
 
-// ---- the decode top-k over several CTAs per query without clusters (any CUDA card; on sm_6x by default under
-// STRATA_SELECT_LONG).  A decode
-// window's 1-5 queries otherwise run one 1,024-thread CTA each (block_topk_wide_kernel past ~135K cells) on one SM
+#endif  // !__HIPCC__ && STRATA_EXPERIMENTAL_SM60
+
+#if !defined(__HIPCC__)
+// ---- the decode top-k over several CTAs per query without clusters (any CUDA card; used on Ada and experimental
+// Pascal / Volta under STRATA_SELECT_LONG). A decode window's 1-5 queries otherwise run one 1,024-thread CTA each
+// (block_topk_wide_kernel past ~135K cells) on one SM
 // apiece: on GP100 0.39 ms per call at 300K cells and 1.15 ms at 1M, x12 QSA layers per window.  Here each query gets
 // n CTAs (a grid of n x nq), CTA r taking blocks [r * per, (r + 1) * per), and the four radix passes, the count and the
 // emit are six kernels in a row on the caller's stream - capturable, no co-residency or spin waits: the kernel boundary
@@ -1991,7 +1994,7 @@ __global__ void __launch_bounds__(MT_T) block_topk_multi_emit_kernel(const float
       }
     }
 }
-#endif  // !__HIPCC__ && STRATA_EXPERIMENTAL_SM60
+#endif  // !__HIPCC__
 }  // namespace
 
 bool qsa_block_scores_slots(const float* const* pooled, const float* const* dead, const float* q_idx,
@@ -3171,9 +3174,9 @@ static bool qsa_block_scores_dx(const float* pooled, const float* dead, const fl
 }
 #endif
 
-#if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
-// STRATA_TOPK_MULTI: 0 off, 1 on for any CUDA card and capacity; unset: on for compute capability 6.x past the register
-// kernel's reach (GP100: 0.39 -> 0.04 ms per call at 300K cells; see block_topk_multi_hist_kernel)
+#if !defined(__HIPCC__)
+// STRATA_TOPK_MULTI: 0 off, 1 on for any CUDA card and capacity; unset: on for Ada in the long-context graph,
+// and for experimental SM60 builds on compute capability 6.x past the register kernel's reach
 static int topk_multi_mode() {
     static const int env = [] {
         const char* v = std::getenv("STRATA_TOPK_MULTI");
@@ -3186,9 +3189,12 @@ static int topk_multi_mode() {
     static thread_local int mode = 0;
     if (dev != cached_device) {
         int major = 0, minor = 0;
-        mode = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-               cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
-               (strata::cc_major_of(major) == 6 || sm70_default_on(major, minor)) ? 2 : 0;
+        const bool ok = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
+        mode = ok && strata::cc_of(major, minor) == 89 ? 1 : 0;
+#if defined(STRATA_EXPERIMENTAL_SM60)
+        if (ok && (strata::cc_major_of(major) == 6 || sm70_default_on(major, minor))) mode = 2;
+#endif
         cudaGetLastError();
         cached_device = dev;
     }
@@ -3216,10 +3222,10 @@ static bool qsa_block_topk_multi(const float* scores, const int32_t* steps, int6
 }
 #endif
 
-// ---- STRATA_SELECT_LONG (verify.cpp, opt-in): the decode select past ~64K cells.  Outside the SM60 build (and on HIP)
-// these are the plain calls; the scratch is never asked for.
+// ---- STRATA_SELECT_LONG (verify.cpp, opt-in): the decode select past ~64K cells. Outside the SM60 build
+// the scorer falls back to the plain call; HIP also uses the plain top-k without scratch.
 int64_t qsa_topk_multi_scratch_ints(int64_t nq) {
-#if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
+#if !defined(__HIPCC__)
     return (nq < MT_MAXQ ? nq : MT_MAXQ) * (int64_t) MT_Q_INTS;
 #else
     (void) nq;
@@ -3229,7 +3235,7 @@ int64_t qsa_topk_multi_scratch_ints(int64_t nq) {
 
 void qsa_block_topk_long(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                          const QsaShapes& s, int32_t* ids, void* stream, int64_t active_blocks, int32_t* multi_scratch) {
-#if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
+#if !defined(__HIPCC__)
     // several CTAs per query through the caller's scratch (decode calls: no active count, a few queries)
     static const bool old = std::getenv("STRATA_TOPK_OLD") != nullptr;
     if (nq > 0 && multi_scratch != nullptr && !old && active_blocks <= 0 && nq <= MT_MAXQ && s.idx_block == R &&

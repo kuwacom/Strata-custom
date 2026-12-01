@@ -2,9 +2,8 @@
 // (block_scores_dx_kernel) and qsa_block_topk_long (the multi-CTA top-k) against qsa_block_scores and qsa_block_topk,
 // bit for bit (GPU, synthetic data, no model).
 //
-// Needs the CUDA build with STRATA_EXPERIMENTAL_SM60 (elsewhere the _long calls forward to the plain ones and there is
-// nothing to compare; the test skips with 77) and STRATA_SCORES_DX=1 STRATA_TOPK_MULTI=1 in the environment, which make
-// the new kernels run on any card (on compute capability 6.x they are the default).  STRATA_TOPK_MULTI_N=<n> fixes the
+// Needs a CUDA build and STRATA_TOPK_MULTI=1 to run top-k on any card. STRATA_SCORES_DX=1 also compares the scorer
+// in a build with STRATA_EXPERIMENTAL_SM60. STRATA_TOPK_MULTI_N=<n> fixes the
 // CTAs per query (the ctest "n3" case), otherwise one per 2,048 blocks of capacity.
 //
 //   scores: random pooled keys, queries and a dead key; nq 1..8 queries with their own n_bid (a decode window's
@@ -29,6 +28,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <vector>
 
@@ -113,11 +113,16 @@ void check_topk(const k::QsaShapes& s, int nq, int64_t ctx, int mode, int64_t ma
     const std::vector<int32_t> steps = make_steps(nq, ctx - nq, s);
     std::vector<float> sc((size_t) (nq * max_blocks), -999.0f);
     std::uniform_real_distribution<float> ur(0.0f, 200.0f);
+    constexpr float inf = std::numeric_limits<float>::infinity();
+    constexpr float edge[] = {-inf, -1.f, -0.f, 0.f, 1.f, inf, std::numeric_limits<float>::quiet_NaN()};
     for (int i = 0; i < nq; ++i) {
         const int32_t nb = steps[(size_t) i * k::kStepCount + k::kStepNBid];
         const bool tail = steps[(size_t) i * k::kStepCount + k::kStepNKv] % s.idx_block != 0;
         for (int64_t j = 0; j <= nb; ++j) {
-            float v = mode == 1 ? 3.0f : mode == 2 ? (float) (rng() % 7u) : ur(rng);
+            float v = ur(rng);
+            if (mode == 1) v = 3.0f;
+            if (mode == 2) v = (float) (rng() % 7u);
+            if (mode == 3) v = edge[j % 7];
             sc[(size_t) (i * max_blocks + j)] = v;
         }
         if (tail && mode != 1) sc[(size_t) (i * max_blocks + nb)] += 1e9f;
@@ -175,14 +180,13 @@ int main(int argc, char** argv) {
     }
     ck(cudaSetDevice(device), "cudaSetDevice");
     if (k::qsa_topk_multi_scratch_ints(1) <= 0) {
-        std::puts("SKIP: this build has no multi-CTA select (CUDA with STRATA_EXPERIMENTAL_SM60)");
+        std::puts("SKIP: this build has no multi-CTA select");
         return 77;
     }
     const char* dx = std::getenv("STRATA_SCORES_DX");
     const char* mt = std::getenv("STRATA_TOPK_MULTI");
-    if (dx == nullptr || dx[0] != '1' || mt == nullptr || mt[0] != '1') {
-        std::fprintf(stderr, "qsa_select_long_parity: set STRATA_SCORES_DX=1 and STRATA_TOPK_MULTI=1 (the kernels are "
-                             "otherwise default only on compute capability 6.x)\n");
+    if (mt == nullptr || mt[0] != '1') {
+        std::fprintf(stderr, "qsa_select_long_parity: set STRATA_TOPK_MULTI=1\n");
         return 2;
     }
     cudaDeviceProp prop{};
@@ -192,16 +196,18 @@ int main(int argc, char** argv) {
 
     const k::QsaShapes s = k::qsa_real_shapes();
     std::mt19937 rng(20261026u);
-    for (int nq : {1, 2, 3, 5, 8})
-        for (int64_t nb : {(int64_t) 8, (int64_t) 31, (int64_t) 32, (int64_t) 33, (int64_t) 1000, (int64_t) 70001, (int64_t) 131072})
-            check_scores(s, nq, nb, rng);
+    if (dx != nullptr && dx[0] == '1') {
+        for (int nq : {1, 2, 3, 5, 8})
+            for (int64_t nb : {(int64_t) 8, (int64_t) 31, (int64_t) 32, (int64_t) 33, (int64_t) 1000, (int64_t) 70001, (int64_t) 131072})
+                check_scores(s, nq, nb, rng);
+    }
 
     bool multi_ran = false;
     const int64_t max_ctx = 524288, max_blocks = max_ctx / s.idx_block + 2;
     for (int nq : {1, 2, 5, 8, 16})
         for (int64_t ctx : {(int64_t) 1000, (int64_t) 2051, (int64_t) 2055, (int64_t) 8192, (int64_t) 70000, (int64_t) 135164,
                             (int64_t) 135168, (int64_t) 300003, max_ctx})
-            for (int mode = 0; mode < 3; ++mode)
+            for (int mode = 0; mode < 4; ++mode)
                 check_topk(s, nq, ctx, mode, max_blocks, rng, multi_ran);
     // a smaller capacity than the context asks for (max_blocks only bounds the row stride)
     for (int nq : {1, 4}) check_topk(s, nq, 40000, 0, 40000 / s.idx_block + 2, rng, multi_ran);

@@ -94,14 +94,14 @@ bool qsa_block_topk_cluster(const float* scores, const int32_t* steps, int64_t n
 void qsa_block_topk_ref(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                         const QsaShapes& s, int32_t* ids, void* stream);
 
-/// The long-context decode select (the verifier's STRATA_SELECT_LONG=1 windows; CUDA builds with
-/// STRATA_EXPERIMENTAL_SM60, elsewhere the plain calls).  qsa_block_topk_long: qsa_block_topk's ids; a call with
-/// `multi_scratch` (qsa_topk_multi_scratch_ints(nq) device ints, one call at a time per scratch, no initial value), no
-/// active count and <= 16 queries runs several CTAs per query (block_topk_multi_*: STRATA_TOPK_MULTI=0 off, =1 on any
-/// card, default compute capability 6.x past the register kernel's reach); otherwise it is qsa_block_topk.
-/// qsa_block_scores_long: qsa_block_scores's bits; a call of <= 8 queries with no active count runs
-/// block_scores_dx_kernel (STRATA_SCORES_DX=0 off, =1 on any card, default compute capability 6.x); otherwise it is
-/// qsa_block_scores.
+/// STRATA_SELECT_LONG=1 の長文 decode グラフで使う選択処理（HIP は通常の実装を使う）
+/// qsa_block_topk_long は qsa_block_topk と同じセルを昇順で返す
+/// active_blocks の指定がなく nq <= 16 の場合、CUDA ではクエリごとに複数 CTA を使用可能
+/// multi_scratch は初期化不要のデバイス領域（qsa_topk_multi_scratch_ints(nq) 要素）で、同時実行間では共有しない
+/// STRATA_TOPK_MULTI=0 で無効、=1 で CUDA 全機種で有効。未指定なら Ada、または experimental SM60 ビルドの
+/// Pascal / Volta で単一 CTA のレジスタ容量を超える場合に使用する
+/// qsa_block_scores_long の DX scorer は experimental SM60 ビルド専用（STRATA_SCORES_DX=0 で無効、=1 で有効）
+/// それ以外は qsa_block_scores と同じ実装を使う
 void qsa_block_topk_long(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                          const QsaShapes& s, int32_t* ids, void* stream, int64_t active_blocks, int32_t* multi_scratch);
 void qsa_block_scores_long(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
