@@ -111,13 +111,7 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
             }
         }
     }
-#if !defined(__HIPCC__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
-    // 参照数は統計値なので、ワープで加算して共有カウンタへの競合を減らせる
-    const int warp_lookups = __reduce_add_sync(0xffffffffu, lookups);
-    if ((threadIdx.x & 31) == 0 && warp_lookups > 0) atomicAdd(&s_lookups, warp_lookups);
-#else
     if (lookups > 0) atomicAdd(&s_lookups, lookups);   // (#783, stuchapin909) most threads see none: skip the shared atomic
-#endif
     __syncthreads();
     // 2. one victim per miss: a clock sweep from the hand. A slot this call uses (stamp == epoch) is never taken;
     //    a referenced one loses its bit as the hand passes it and is taken on the next pass.

@@ -3191,7 +3191,7 @@ static int topk_multi_mode() {
         int major = 0, minor = 0;
         const bool ok = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
                         cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
-        mode = ok && strata::cc_of(major, minor) == 89 ? 1 : 0;
+        mode = ok && strata::cc_of(major, minor) == 89 ? 3 : 0;
 #if defined(STRATA_EXPERIMENTAL_SM60)
         if (ok && (strata::cc_major_of(major) == 6 || sm70_default_on(major, minor))) mode = 2;
 #endif
@@ -3199,6 +3199,15 @@ static int topk_multi_mode() {
         cached_device = dev;
     }
     return mode;
+}
+
+static bool topk_multi_on(int64_t max_blocks) {
+    static const bool old = std::getenv("STRATA_TOPK_OLD") != nullptr;
+    if (old) return false;
+    const int mode = topk_multi_mode();
+    // Ada では単一 CTA の容量を超える前でも有利だが、閾値を下げても短い容量では起動を増やさない
+    return mode == 1 || (mode == 2 && max_blocks > (int64_t) TK_T * TK_PER) ||
+           (mode == 3 && max_blocks >= 65536 / R + 2);
 }
 
 static bool qsa_block_topk_multi(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
@@ -3224,6 +3233,19 @@ static bool qsa_block_topk_multi(const float* scores, const int32_t* steps, int6
 
 // ---- STRATA_SELECT_LONG (verify.cpp, opt-in): the decode select past ~64K cells. Outside the SM60 build
 // the scorer falls back to the plain call; HIP also uses the plain top-k without scratch.
+bool qsa_select_long_supported(int64_t max_blocks) {
+#if !defined(__HIPCC__)
+#if defined(STRATA_EXPERIMENTAL_SM60)
+    int sms = 0;
+    if (scores_multi_on() && scores_dx_device(sms)) return true;
+#endif
+    return topk_multi_on(max_blocks);
+#else
+    (void) max_blocks;
+    return false;
+#endif
+}
+
 int64_t qsa_topk_multi_scratch_ints(int64_t nq) {
 #if !defined(__HIPCC__)
     return (nq < MT_MAXQ ? nq : MT_MAXQ) * (int64_t) MT_Q_INTS;
@@ -3237,11 +3259,9 @@ void qsa_block_topk_long(const float* scores, const int32_t* steps, int64_t nq, 
                          const QsaShapes& s, int32_t* ids, void* stream, int64_t active_blocks, int32_t* multi_scratch) {
 #if !defined(__HIPCC__)
     // several CTAs per query through the caller's scratch (decode calls: no active count, a few queries)
-    static const bool old = std::getenv("STRATA_TOPK_OLD") != nullptr;
-    if (nq > 0 && multi_scratch != nullptr && !old && active_blocks <= 0 && nq <= MT_MAXQ && s.idx_block == R &&
+    if (nq > 0 && multi_scratch != nullptr && active_blocks <= 0 && nq <= MT_MAXQ && s.idx_block == R &&
         cap >= qsa_selection_width(kTopkMaxCells, s)) {
-        const int mode = topk_multi_mode();
-        if ((mode == 1 || (mode == 2 && max_blocks > (int64_t) TK_T * TK_PER)) &&
+        if (topk_multi_on(max_blocks) &&
             qsa_block_topk_multi(scores, steps, nq, max_blocks, cap, ids, stream, multi_scratch))
             return;
     }

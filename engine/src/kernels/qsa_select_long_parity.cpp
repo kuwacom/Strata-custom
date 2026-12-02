@@ -209,6 +209,18 @@ int main(int argc, char** argv) {
                             (int64_t) 135168, (int64_t) 300003, max_ctx})
             for (int mode = 0; mode < 4; ++mode)
                 check_topk(s, nq, ctx, mode, max_blocks, rng, multi_ran);
+    // 128K 相当の容量で16 CTA、本番の末尾用2ブロックを加えた場合は17 CTAになる
+    for (int64_t blocks : {131072 / s.idx_block, 131072 / s.idx_block + 2})
+        for (int64_t ctx : {int64_t{65536}, int64_t{65539}})
+            for (int mode = 0; mode < 4; ++mode) {
+                bool boundary_ran = false;
+                check_topk(s, 5, ctx, mode, blocks, rng, boundary_ran);
+                if (!boundary_ran) {
+                    std::printf("FAIL: multi-CTA top-k did not run at ctx %lld, max_blocks %lld\n",
+                                (long long) ctx, (long long) blocks);
+                    ++g_failed;
+                }
+            }
     // a smaller capacity than the context asks for (max_blocks only bounds the row stride)
     for (int nq : {1, 4}) check_topk(s, nq, 40000, 0, 40000 / s.idx_block + 2, rng, multi_ran);
     if (!multi_ran) {
