@@ -192,18 +192,29 @@ inline bool g_qdedup() { static const bool on = [] { const char* v = std::getenv
 // fork F4 (Eddoursul): 2-4 token dense projections read an interleaved copy of the q8_1 activations (bitwise the same
 // outputs); STRATA_MMVQ_IL=0 keeps native_mmvq's multi-column kernels
 inline bool g_mmvq_il() { static const bool on = [] { const char* v = std::getenv("STRATA_MMVQ_IL"); return v == nullptr || v[0] != '0'; }(); return on; }
-// STRATA_SELECT_LONG=1 (opt-in): a window graph past select_long_at() cells takes the long-context QSA select
+// STRATA_SELECT_LONG=0 で無効、未指定なら検証済みの Ada だけで有効にする
+// STRATA_SELECT_LONG=1: a window graph past select_long_at() cells takes the long-context QSA select
 // (qsa_block_topk_long's multi-CTA top-k through topk_scratch_, qsa_block_scores_long's shuffle-free decode scorer
 // in experimental SM60 builds; the same ids and score bits). The top-k also runs on Ada in a regular CUDA build.
 // The additional launches only pay back at long context (4x GP100: 0.5 ms a window more at 1K, even at 30K,
 // 4.0-4.7 ms less at 300K), so the verifier keeps a second set of graphs. Off: no scratch, no second graphs.
 #if !defined(STRATA_GPU_METAL)
-inline bool select_long_requested() {
-    static const bool on = [] {
+inline bool select_long_requested(int device) {
+    static const int requested = [] {
         const char* v = std::getenv("STRATA_SELECT_LONG");
-        return v != nullptr && v[0] == '1';
+        return v == nullptr ? -1 : v[0] == '1' ? 1 : 0;
     }();
-    return on;
+    if (requested >= 0) return requested == 1;
+#if defined(STRATA_USE_HIP)
+    (void) device;
+    return false;
+#else
+    int major = 0, minor = 0;
+    const bool known = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) == cudaSuccess &&
+                       cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) == cudaSuccess;
+    if (!known) cudaGetLastError();
+    return known && major == 8 && minor == 9;
+#endif
 }
 #endif
 // STRATA_SELECT_LONG_AT: the threshold in cells (default 65536; 0: always)
@@ -1026,7 +1037,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     max_blocks_ = max_cells / s.idx_block + 2;
 #if !defined(STRATA_GPU_METAL)
     // このセッションで境界に届かない場合は、scratch と第2グラフを確保しない
-    select_long_enabled_ = select_long_requested() && max_cells >= select_long_at() &&
+    select_long_enabled_ = max_cells >= select_long_at() && select_long_requested(device_) &&
                            strata::kernels::qsa_select_long_supported(max_blocks_);
 #endif
     attn_scratch_floats_ = (int64_t) strata::kernels::qsa_decode_attn_scratch_floats(cap_, s);
