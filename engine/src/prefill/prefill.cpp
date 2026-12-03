@@ -5355,6 +5355,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         break;
                     }
                     pt.mark(kPfQsaSel, cs);
+                    static const bool old_sel = std::getenv("STRATA_SELECT_OLD") != nullptr;
 #if !defined(STRATA_GPU_METAL)
                     // STRATA_SELECT_TWO_PASS=1 (qsa_two_pass.hpp): the tensor-core scorer's calls whose last query has
                     // STRATA_SELECT_TWO_PASS_MIN blocks or more score every block in single-pass TF32 and again in 3xTF32
@@ -5370,6 +5371,19 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     const bool tp_ok = tp_on && tp_nbid + 1 >= tp_min &&
                                        strata::kernels::qsa_two_pass_keys(st.idx_pooled, tp_nbid, m.sel_batch, m.max_blocks,
                                                                           m.attn, tp_bytes, m.cs);
+#if !defined(STRATA_USE_HIP)
+                    static const bool pack_keys = [] {
+                        const char* v = std::getenv("STRATA_QSA_PREFILL_FP16");
+                        return v && std::strcmp(v, "2") == 0;
+                    }();
+                    uint16_t* packed = nullptr;
+                    const int64_t key_count = tp_nbid * s.idx_dim;
+                    if (pack_keys && !tp_on && !old_sel && T > m.sel_batch && (uint64_t) key_count * sizeof(uint16_t) <= tp_bytes) {
+                        // 全クエリタイルで同じキーを読むため、注意の一時領域にこの層の FP16 キーを一度だけ作る
+                        packed = reinterpret_cast<uint16_t*>(m.attn);
+                        to_f16(st.idx_pooled, packed, key_count, m.cs);
+                    }
+#endif
 #endif
                     for (int64_t t0 = 0; t0 < T; t0 += m.sel_batch) {
                         const int64_t nb = std::min(m.sel_batch, T - t0);
@@ -5379,17 +5393,24 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                                                 strata::kernels::kStepNBid)] + 1;
                         // the scores on tensor cores (3xTF32: FP32-level, not bitwise), below sm_80 the FP32 tiled kernel with STRATA_SELECT_SIMT=1;
                         // STRATA_SELECT_OLD=1: the warp kernel
-                        static const bool old_sel = std::getenv("STRATA_SELECT_OLD") != nullptr;
                         bool tp_call = false;
+                        bool tc_call = false;
 #if !defined(STRATA_GPU_METAL)
                         tp_call = tp_ok && !old_sel && active >= tp_min &&
                                   strata::kernels::qsa_block_scores_two_pass(st.idx_pooled, st.idx_dead, m.q_idx + t0 * kIdxQW,
                                                                              steps0, nb, m.sel_batch, m.max_blocks, s,
                                                                              m.sel_scores, m.attn, tp_bytes, m.cs, active);
 #endif
-                        if (!tp_call && (old_sel || !strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + t0 * kIdxQW,
-                                                                             steps0, nb, m.max_blocks, s, m.sel_scores,
-                                                                             m.cs, active)))
+                        if (!tp_call && !old_sel) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+                            tc_call = strata::kernels::qsa_block_scores_tc_packed(st.idx_pooled, packed, st.idx_dead,
+                                m.q_idx + t0 * kIdxQW, steps0, nb, m.max_blocks, s, m.sel_scores, m.cs, active);
+#else
+                            tc_call = strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead,
+                                m.q_idx + t0 * kIdxQW, steps0, nb, m.max_blocks, s, m.sel_scores, m.cs, active);
+#endif
+                        }
+                        if (!tp_call && !tc_call)
                             strata::kernels::qsa_block_scores(st.idx_pooled, st.idx_dead, m.q_idx + t0 * kIdxQW, steps0, nb,
                                                               m.max_blocks, s, m.sel_scores, m.cs, active);
                         strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, m.max_blocks, m.cap, s,

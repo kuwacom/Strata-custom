@@ -224,8 +224,9 @@ __device__ __forceinline__ void mma_score_fp16(float* c, const uint32_t* a, cons
 #endif
 }
 
-template<bool Fp16 = false>
+template<bool Fp16 = false, bool PackedKeys = false>
 __global__ void __launch_bounds__(128) block_scores_tc_kernel(const float* __restrict__ pooled,
+                                                              const uint2* __restrict__ packed_keys,
                                                               const float* __restrict__ q_idx,
                                                               const int32_t* __restrict__ steps, int64_t nq,
                                                               int64_t max_blocks, int64_t reach,
@@ -262,13 +263,19 @@ __global__ void __launch_bounds__(128) block_scores_tc_kernel(const float* __res
         __syncthreads();                              // the previous tile's reads are done
         for (int i = t; i < TC_NB * IDX_DIM / 4; i += 128) {
             const int r = i / (IDX_DIM / 4), c = i % (IDX_DIM / 4);
-            float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
-            if (b0 + r < hi_nbid) v = reinterpret_cast<const float4*>(pooled + (b0 + r) * IDX_DIM)[c];
-            if constexpr (Fp16) {
-                reinterpret_cast<uint2*>(sK + r * TC_KS / 2)[c] =
-                    make_uint2(score_half_pair(v.x, v.y), score_half_pair(v.z, v.w));
+            if constexpr (PackedKeys) {
+                uint2 v{};
+                if (b0 + r < hi_nbid) v = packed_keys[(b0 + r) * (IDX_DIM / 4) + c];
+                reinterpret_cast<uint2*>(sK + r * (TC_KS / 2))[c] = v;
             } else {
-                *reinterpret_cast<float4*>(sK + r * TC_KS + c * 4) = v;
+                float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+                if (b0 + r < hi_nbid) v = reinterpret_cast<const float4*>(pooled + (b0 + r) * IDX_DIM)[c];
+                if constexpr (Fp16) {
+                    reinterpret_cast<uint2*>(sK + r * (TC_KS / 2))[c] =
+                        make_uint2(score_half_pair(v.x, v.y), score_half_pair(v.z, v.w));
+                } else {
+                    *reinterpret_cast<float4*>(sK + r * TC_KS + c * 4) = v;
+                }
             }
         }
         __syncthreads();
@@ -2359,11 +2366,13 @@ void qsa_block_scores_rows(const QsaScoreRows& rows, const float* q_idx, const i
     if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores_rows: %s\n", cudaGetErrorString(e)); std::exit(1); }
 }
 
-bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
-                         int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks) {
+bool qsa_block_scores_tc_packed(const float* pooled, const uint16_t* packed, const float* dead, const float* q_idx,
+                                const int32_t* steps, int64_t nq, int64_t max_blocks, const QsaShapes& s,
+                                float* scores, void* stream, int64_t active_blocks) {
     if (nq <= 0) return true;
     if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R || nq > 65535 * TC_QT) return false;
 #if defined(__HIPCC__)
+    (void) packed;
     // AMD: the gfx12 (RDNA4) WMMA scorer, opt-in (STRATA_SELECT_WMMA=1): it selects slightly differently from the warp
     // kernel (254/256 queries the same), so the default keeps the warp kernel; every other target keeps it too (false)
     static const bool wmma_on = [] {
@@ -2477,14 +2486,17 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
     }
     static const bool fp16_scores = [] {
         const char* v = std::getenv("STRATA_QSA_PREFILL_FP16");
-        return v && std::strcmp(v, "1") == 0;
+        return v && (!std::strcmp(v, "1") || !std::strcmp(v, "2"));
     }();
     const int bytes = (TC_QT * TC_QS + TC_NB * TC_KS) * (int) sizeof(float);
     const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
     const int64_t per = (int64_t) TC_NB * TC_ITER;
     const dim3 grid((unsigned) ((reach + per - 1) / per), (unsigned) ((nq + TC_QT - 1) / TC_QT));
-    if (fp16_scores) {
-        block_scores_tc_kernel<true><<<grid, 128, bytes / 2, (cudaStream_t) stream>>>(pooled, q_idx, steps, nq,
+    if (packed != nullptr) {
+        block_scores_tc_kernel<true, true><<<grid, 128, bytes / 2, (cudaStream_t) stream>>>(
+            nullptr, reinterpret_cast<const uint2*>(packed), q_idx, steps, nq, max_blocks, reach, scores);
+    } else if (fp16_scores) {
+        block_scores_tc_kernel<true><<<grid, 128, bytes / 2, (cudaStream_t) stream>>>(pooled, nullptr, q_idx, steps, nq,
                                                                                      max_blocks, reach, scores);
     } else {
         static bool attr[64] = {};   // the shared-memory opt-in is per device (a layer split runs it on several)
@@ -2498,7 +2510,7 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
             }
             attr[adev] = true;
         }
-        block_scores_tc_kernel<false><<<grid, 128, bytes, (cudaStream_t) stream>>>(pooled, q_idx, steps, nq, max_blocks, reach,
+        block_scores_tc_kernel<false><<<grid, 128, bytes, (cudaStream_t) stream>>>(pooled, nullptr, q_idx, steps, nq, max_blocks, reach,
                                                                                  scores);
     }
     block_scores_tail_kernel<<<(unsigned) nq, 32, 0, (cudaStream_t) stream>>>(dead, q_idx, steps, max_blocks, scores);
@@ -2506,6 +2518,11 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
     if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores_tc: %s\n", cudaGetErrorString(e)); std::exit(1); }
     return true;
 #endif
+}
+
+bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
+                         int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks) {
+    return qsa_block_scores_tc_packed(pooled, nullptr, dead, q_idx, steps, nq, max_blocks, s, scores, stream, active_blocks);
 }
 
 void qsa_block_topk_ref(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,

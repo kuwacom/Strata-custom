@@ -75,6 +75,12 @@ bool qsa_block_scores_rows(const float* pooled, const float* dead, const float* 
 bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                          int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks);
 
+/// Prefill の一時領域にある FP16 pooled キーをテンソルコアで再利用する
+/// packed は active_blocks - 1 行、各行 idx_dim 要素。nullptr なら通常の読み込み
+bool qsa_block_scores_tc_packed(const float* pooled, const uint16_t* packed, const float* dead, const float* q_idx,
+                                const int32_t* steps, int64_t nq, int64_t max_blocks, const QsaShapes& s,
+                                float* scores, void* stream, int64_t active_blocks);
+
 /// ids [nq, cap] (cells, ascending); `cap` >= the largest selection width.
 void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                     const QsaShapes& s, int32_t* ids, void* stream,
