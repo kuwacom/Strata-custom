@@ -5769,12 +5769,20 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             fused::quantize_act_native(m.Xr, T, N, m.Xq, m.cs);
                         } else if (fused_nat) fused::quantize_act_native(m.mixed, T, N, m.Xq, m.cs);
                         else fused::quantize_act(m.mixed, T, N, m.Xq, m.cs);
+                        fused::group(m.ids, T * K, (int) K, (int) m.g->n_expert, m.GU, m.slot_dev, m.src_dev, m.cs);
+                        if (rs_on) {
+                            // grouping の先頭テーブルだけを取得し、未発行の転送を issuer が間引けるようにする
+                            if (m.up_ring.d2h_sync(m.cnt.data(), m.GU, m.cnt.size() * sizeof(int32_t), cs) != cudaSuccess) {
+                                err = "prefill: fused routing counts download failed";
+                                return false;
+                            }
+                            rs_gate.publish(l, m.cnt.data());
+                        }
                         // (a folded trellis down: H rotated inside experts_native; off again after the layer's launches)
                         if (fused_nat && had_d) fused::set_down_rotation(true, had_sh);
                         // STRATA_PF_P1A=1 (gfx1151): the layer input's FP16 rows for the P1A kernels (p1a_input keeps nullptr otherwise)
                         if (fused_nat && !fp4_nat && !fp8_nat) fused::p1a_input(had_gu ? nullptr : m.mixed_h, m.H_bytes);
                         bool p1a_layer = false;
-                        fused::group(m.ids, T * K, (int) K, (int) m.g->n_expert, m.GU, m.slot_dev, m.src_dev, m.cs);
                         // launches over the experts in id order, each at most kMaxBatch experts (STRATA_PF_BATCH: below)
                         // of which at most a third of the ring streamed: the next batch's blobs arrive while one computes.
                         // An expert the routing did not pick has no tiles; its ring slot is given back with its batch.
@@ -5816,7 +5824,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 // one copy stream, in order: the batch's last blob covers the others
                                 pt.mark(kPfWaitCopy, cs);
                                 wait_issued(k - 1);
-                                wait_copied(k - 1, (k - 1) % (size_t) m.ring);
+                                size_t needed = k;
+                                // 間引いた slot の古いイベントでは、このバッチの転送完了を待てない
+                                while (rs_on && needed > k0 && rs_gate.unrouted(l, seq[needed - 1].e)) --needed;
+                                if (needed > k0) {
+                                    wait_copied(needed - 1, (needed - 1) % (size_t) m.ring);
+                                }
                             }
                             pt.mark(kPfGemmGU, cs);
                             if (fp4_nat) {
