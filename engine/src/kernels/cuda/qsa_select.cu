@@ -201,14 +201,39 @@ __device__ __forceinline__ void mma_tf32(float* c, const uint32_t* a, const uint
 #endif
 }
 
+// FP16 に丸めるのは QK の入力だけで、内積と head の加算は FP32 のままにする
+__device__ __forceinline__ uint32_t score_half_pair(float low, float high) {
+#if STRATA_SEL_SM80
+    uint32_t pair;
+    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(pair) : "f"(high), "f"(low));
+    return pair;
+#else
+    __trap();
+    return 0;
+#endif
+}
+
+__device__ __forceinline__ void mma_score_fp16(float* c, const uint32_t* a, const uint32_t* b) {
+#if STRATA_SEL_SM80
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+                 "{%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#else
+    __trap();
+#endif
+}
+
+template<bool Fp16 = false>
 __global__ void __launch_bounds__(128) block_scores_tc_kernel(const float* __restrict__ pooled,
                                                               const float* __restrict__ q_idx,
                                                               const int32_t* __restrict__ steps, int64_t nq,
                                                               int64_t max_blocks, int64_t reach,
                                                               float* __restrict__ out) {
     extern __shared__ __align__(16) float sm[];
+    constexpr int pack = Fp16 ? 2 : 1;
     float* sQ = sm;                                   // [TC_QT][TC_QS]
-    float* sK = sm + TC_QT * TC_QS;                   // [TC_NB][TC_KS]
+    float* sK = sm + TC_QT * TC_QS / pack;            // [TC_NB][TC_KS]
     __shared__ int s_nbid[TC_QT];
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5, gid = lane >> 2, tig = lane & 3;
     const int64_t q0 = (int64_t) blockIdx.y * TC_QT;
@@ -216,7 +241,12 @@ __global__ void __launch_bounds__(128) block_scores_tc_kernel(const float* __res
         const int r = i / (IDX_HEADS * IDX_DIM / 4), c = i % (IDX_HEADS * IDX_DIM / 4);
         float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
         if (q0 + r < nq) v = reinterpret_cast<const float4*>(q_idx + (q0 + r) * IDX_HEADS * IDX_DIM)[c];
-        *reinterpret_cast<float4*>(sQ + r * TC_QS + c * 4) = v;
+        if constexpr (Fp16) {
+            reinterpret_cast<uint2*>(sQ + r * TC_QS / 2)[c] =
+                make_uint2(score_half_pair(v.x, v.y), score_half_pair(v.z, v.w));
+        } else {
+            *reinterpret_cast<float4*>(sQ + r * TC_QS + c * 4) = v;
+        }
     }
     if (t < TC_QT) s_nbid[t] = q0 + t < nq ? steps[(q0 + t) * kStepCount + kStepNBid] : 0;
     int lo_nbid = 0x7fffffff, hi_nbid = 0;
@@ -234,35 +264,55 @@ __global__ void __launch_bounds__(128) block_scores_tc_kernel(const float* __res
             const int r = i / (IDX_DIM / 4), c = i % (IDX_DIM / 4);
             float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
             if (b0 + r < hi_nbid) v = reinterpret_cast<const float4*>(pooled + (b0 + r) * IDX_DIM)[c];
-            *reinterpret_cast<float4*>(sK + r * TC_KS + c * 4) = v;
+            if constexpr (Fp16) {
+                reinterpret_cast<uint2*>(sK + r * TC_KS / 2)[c] =
+                    make_uint2(score_half_pair(v.x, v.y), score_half_pair(v.z, v.w));
+            } else {
+                *reinterpret_cast<float4*>(sK + r * TC_KS + c * 4) = v;
+            }
         }
         __syncthreads();
         float acc[IDX_HEADS][4];
 #pragma unroll
         for (int h = 0; h < IDX_HEADS; ++h) acc[h][0] = acc[h][1] = acc[h][2] = acc[h][3] = 0.f;
-        const float* kr = sK + (warp * 8 + gid) * TC_KS;
+        if constexpr (Fp16) {
+            const auto* kr = reinterpret_cast<const uint32_t*>(sK) + (warp * 8 + gid) * (TC_KS / 2);
 #pragma unroll 4
-        for (int k0 = 0; k0 < IDX_DIM; k0 += 8) {
-            const float kx0 = kr[k0 + tig], kx1 = kr[k0 + tig + 4];
-            uint32_t bh[2], bl[2];
-            bh[0] = tf32_hi(kx0);
-            bh[1] = tf32_hi(kx1);
-            bl[0] = tf32_hi(kx0 - __uint_as_float(bh[0]));
-            bl[1] = tf32_hi(kx1 - __uint_as_float(bh[1]));
+            for (int k0 = 0; k0 < IDX_DIM / 2; k0 += 8) {
+                const uint32_t b[] = {kr[k0 + tig], kr[k0 + tig + 4]};
 #pragma unroll
-            for (int h = 0; h < IDX_HEADS; ++h) {
-                const float* qa = sQ + h * IDX_DIM + k0 + tig;
-                const float x0 = qa[gid * TC_QS], x1 = qa[(gid + 8) * TC_QS];
-                const float x2 = qa[gid * TC_QS + 4], x3 = qa[(gid + 8) * TC_QS + 4];
-                uint32_t ah[4], al[4];
-                ah[0] = tf32_hi(x0); ah[1] = tf32_hi(x1); ah[2] = tf32_hi(x2); ah[3] = tf32_hi(x3);
-                al[0] = tf32_hi(x0 - __uint_as_float(ah[0]));
-                al[1] = tf32_hi(x1 - __uint_as_float(ah[1]));
-                al[2] = tf32_hi(x2 - __uint_as_float(ah[2]));
-                al[3] = tf32_hi(x3 - __uint_as_float(ah[3]));
-                mma_tf32(acc[h], al, bh);
-                mma_tf32(acc[h], ah, bl);
-                mma_tf32(acc[h], ah, bh);
+                for (int h = 0; h < IDX_HEADS; ++h) {
+                    const auto* qa = reinterpret_cast<const uint32_t*>(sQ) + h * (IDX_DIM / 2) + k0 + tig;
+                    const uint32_t a[] = {qa[gid * (TC_QS / 2)], qa[(gid + 8) * (TC_QS / 2)],
+                                          qa[gid * (TC_QS / 2) + 4], qa[(gid + 8) * (TC_QS / 2) + 4]};
+                    mma_score_fp16(acc[h], a, b);
+                }
+            }
+        } else {
+            const float* kr = sK + (warp * 8 + gid) * TC_KS;
+#pragma unroll 4
+            for (int k0 = 0; k0 < IDX_DIM; k0 += 8) {
+                const float kx0 = kr[k0 + tig], kx1 = kr[k0 + tig + 4];
+                uint32_t bh[2], bl[2];
+                bh[0] = tf32_hi(kx0);
+                bh[1] = tf32_hi(kx1);
+                bl[0] = tf32_hi(kx0 - __uint_as_float(bh[0]));
+                bl[1] = tf32_hi(kx1 - __uint_as_float(bh[1]));
+#pragma unroll
+                for (int h = 0; h < IDX_HEADS; ++h) {
+                    const float* qa = sQ + h * IDX_DIM + k0 + tig;
+                    const float x0 = qa[gid * TC_QS], x1 = qa[(gid + 8) * TC_QS];
+                    const float x2 = qa[gid * TC_QS + 4], x3 = qa[(gid + 8) * TC_QS + 4];
+                    uint32_t ah[4], al[4];
+                    ah[0] = tf32_hi(x0); ah[1] = tf32_hi(x1); ah[2] = tf32_hi(x2); ah[3] = tf32_hi(x3);
+                    al[0] = tf32_hi(x0 - __uint_as_float(ah[0]));
+                    al[1] = tf32_hi(x1 - __uint_as_float(ah[1]));
+                    al[2] = tf32_hi(x2 - __uint_as_float(ah[2]));
+                    al[3] = tf32_hi(x3 - __uint_as_float(ah[3]));
+                    mma_tf32(acc[h], al, bh);
+                    mma_tf32(acc[h], ah, bl);
+                    mma_tf32(acc[h], ah, bh);
+                }
             }
         }
         // relu per head, heads added in order (as the warp kernel), written where the block completed for the query
@@ -2425,23 +2475,32 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
                                      false);
         }
     }
-    static bool attr[64] = {};   // the shared-memory opt-in is per device (a layer split runs it on several)
-    int adev = 0;
-    cudaGetDevice(&adev);
+    static const bool fp16_scores = [] {
+        const char* v = std::getenv("STRATA_QSA_PREFILL_FP16");
+        return v && std::strcmp(v, "1") == 0;
+    }();
     const int bytes = (TC_QT * TC_QS + TC_NB * TC_KS) * (int) sizeof(float);
-    if (!attr[adev]) {
-        if (cudaFuncSetAttribute(block_scores_tc_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) !=
-            cudaSuccess) {
-            cudaGetLastError();
-            return false;
-        }
-        attr[adev] = true;
-    }
     const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
     const int64_t per = (int64_t) TC_NB * TC_ITER;
     const dim3 grid((unsigned) ((reach + per - 1) / per), (unsigned) ((nq + TC_QT - 1) / TC_QT));
-    block_scores_tc_kernel<<<grid, 128, bytes, (cudaStream_t) stream>>>(pooled, q_idx, steps, nq, max_blocks, reach,
-                                                                         scores);
+    if (fp16_scores) {
+        block_scores_tc_kernel<true><<<grid, 128, bytes / 2, (cudaStream_t) stream>>>(pooled, q_idx, steps, nq,
+                                                                                     max_blocks, reach, scores);
+    } else {
+        static bool attr[64] = {};   // the shared-memory opt-in is per device (a layer split runs it on several)
+        int adev = 0;
+        cudaGetDevice(&adev);
+        if (!attr[adev]) {
+            if (cudaFuncSetAttribute(block_scores_tc_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) !=
+                cudaSuccess) {
+                cudaGetLastError();
+                return false;
+            }
+            attr[adev] = true;
+        }
+        block_scores_tc_kernel<false><<<grid, 128, bytes, (cudaStream_t) stream>>>(pooled, q_idx, steps, nq, max_blocks, reach,
+                                                                                 scores);
+    }
     block_scores_tail_kernel<<<(unsigned) nq, 32, 0, (cudaStream_t) stream>>>(dead, q_idx, steps, max_blocks, scores);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores_tc: %s\n", cudaGetErrorString(e)); std::exit(1); }
@@ -3909,7 +3968,7 @@ bool tp_device_ok() {
         const int cc = w && (!std::strcmp(w, "1") || !std::strcmp(w, "select")) ? 7 : strata::cc_major_of(major);
         const int bytes = (TC_QT * TC_QS + TC_NB * TC_KS) * (int) sizeof(float);
         good = good && cc >= 8 &&
-               cudaFuncSetAttribute(block_scores_tc_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) ==
+               cudaFuncSetAttribute(block_scores_tc_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) ==
                    cudaSuccess &&
                cudaFuncSetAttribute(tp_full_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) == cudaSuccess;
         cudaGetLastError();
