@@ -1331,12 +1331,15 @@ queries whose ids differ (must be 0). Where the scorer cannot run (HIP, Metal an
 `STRATA_QSA_WARP`, the layer-major prompt path) a set switch prints one line saying it is not used there, and the
 selection is unchanged.
 
-`STRATA_PREFILL_ROUTED_STREAM=1` (opt-in; the streamed prompt walk of a chunk of 1,024 tokens or more, one GPU, the
-issuer thread): the issuer keeps at most `STRATA_PREFILL_ROUTED_STREAM_DEPTH` copies (default 16) queued ahead of the
+`STRATA_PREFILL_ROUTED_STREAM=1` (opt-in; the threaded issuer for a streamed prompt chunk, normally 1,024 tokens or
+more): the issuer keeps at most `STRATA_PREFILL_ROUTED_STREAM_DEPTH` copies (default 16) queued ahead of the
 PCIe link, each layer's routing is handed to it as soon as the layer's router has run, and an expert not yet copied that
 no token of the chunk routes to is not copied at all. The routed experts go into the same ring slots as without the
 switch, so the prompt's results are the same bits, and the slots the prompt borrowed are refilled from RAM as before.
-With `STRATA_TRACE=1` each chunk prints how many ring entries it copied and how many it dropped. With
+Host and fused grouping both publish routing. The fused path waits only through the last routed entry in each batch.
+Each GPU in a layer split has its own gate and issuer; the separate peer prompt ring (`--peer-device`) is excluded.
+With `STRATA_TRACE=1` each routed chunk prints how many ring entries it copied, how many entries and bytes it dropped,
+and the host time spent downloading fused routing counts with `d2h_sync`. With
 `STRATA_PREFILL_COPY_EVENT_EVERY` above 1 or `STRATA_PREFILL_COPY_WAIT_DEDUPE=1` the switch stays off: those keep the
 default issuer, whose copy records the routed walk does not write. When the switch is set but a streamed chunk keeps the
 default walk (these two, `STRATA_PREFILL_ISSUER=0` or the peer prompt ring), the engine prints the reason once. On an

@@ -31,7 +31,7 @@ struct Case {
     int link_ticks = 3;      // ticks per copy
     int publish_delay = 5;   // ticks from the end of layer l-1 to layer l's routing
     int compute_ticks = 1;   // ticks per routed entry
-    bool publish = true;     // false: no layer is ever published (the fused path, or the switch off)
+    bool publish = true;     // false: no layer is ever published (the switch off)
     int staged_every = 0;    // every n-th entry has a stager job (never dropped); 0: none
     unsigned seed = 1;
 };
@@ -294,7 +294,7 @@ int main() {
     // Which chunks take the routed walk: the copy policies of STRATA_PREFILL_COPY_EVENT_EVERY > 1 and
     // STRATA_PREFILL_COPY_WAIT_DEDUPE=1 keep the default issuer.  Otherwise a sparse consumer's wait_copied would spin
     // on an a_rec the routed walk never publishes, and the requested release-wait deduplication would be bypassed.
-    expect(rs::eligible(true, true, false, 1, false), "streamed threaded single GPU: routed walk eligible");
+    expect(rs::eligible(true, true, false, 1, false), "streamed threaded without a peer prompt ring: routed walk eligible");
     expect(!rs::eligible(false, true, false, 1, false), "short prompt: default walk");
     expect(!rs::eligible(true, false, false, 1, false), "inline issuer: default walk");
     expect(!rs::eligible(true, true, true, 1, false), "peer prompt ring: default walk");
@@ -334,6 +334,19 @@ int main() {
         expect(!g.unrouted(1, -1) && !g.unrouted(1, 8) && !g.unrouted(-1, 0) && !g.unrouted(3, 0), "out of range: kept");
         g.reset(3, 8);
         expect(!g.published(1) && !g.unrouted(1, 0), "reset: nothing published");
+    }
+
+    {
+        rs::RouteGate g;
+        g.reset(1, 7);
+        const int32_t counts[] = {1, 1, 0, 1, 0, 0, 0};
+        g.publish(0, counts);
+        const std::vector<Entry> seq = {{0, 0, -1}, {0, 1, -1}, {0, 2, -1}, {0, 3, -1},
+                                        {0, 4, -1}, {0, 5, -1}, {0, 6, -1}};
+        expect(rs::needed_end(seq, 1, 4, g) == 4, "middle unrouted: wait for the last entry");
+        expect(rs::needed_end(seq, 3, 7, g) == 4, "tail unrouted: wait for the first entry of this batch");
+        expect(rs::needed_end(seq, 4, 7, g) == 4, "all unrouted: do not wait for an entry in the previous batch");
+        expect(rs::needed_end(seq, 3, 3, g) == 3, "empty batch: nothing to wait for");
     }
 
     std::printf("routed_stream_test: simulated chunks\n");

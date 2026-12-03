@@ -13,8 +13,8 @@
 //   - after a layer's router, the compute thread publishes which experts at least one token routes to (RouteGate);
 //   - the issuer drops an entry not yet issued whose layer is published and whose expert no token routes to.
 //     Entries already issued stay; every routed entry is issued, into the ring slot it has today (k % ring), and
-//     the consumer's walk is unchanged (it never reads an unrouted entry's slot), so the prompt's products are the
-//     same bits.  Only entries copied straight from the pinned arena are dropped: an entry staged through the
+//     neither consumer reads an unrouted entry's slot: the fused consumer waits on the last routed entry in its
+//     batch. The prompt's products are the same bits. Only entries copied straight from the pinned arena are dropped: an entry staged through the
 //     Stager's pinned buffers keeps its copy (its job queue is consumed in order).
 // Header-only so the walk and its bookkeeping are tested on the CPU (tests/prefill/routed_stream_test.cpp).
 #include <algorithm>
@@ -69,7 +69,7 @@ public:
         pub_.reset(new std::atomic<uint8_t>[(size_t) (n_layers_ > 0 ? n_layers_ : 1)]);
         for (int64_t l = 0; l < n_layers_; ++l) pub_[(size_t) l].store(0, std::memory_order_relaxed);
     }
-    // `cnt[e]`: the tokens of the chunk that route to expert e in layer l (the host grouping's counts)
+    // `cnt[e]`: the tokens of the chunk that route to expert e in layer l (from host or fused grouping)
     void publish(int64_t l, const int32_t* cnt) {
         if (l < 0 || l >= n_layers_ || cnt == nullptr) return;
         uint8_t* row = routed_.data() + (size_t) l * (size_t) n_expert_;
@@ -91,6 +91,14 @@ private:
     std::vector<uint8_t> routed_;
     std::unique_ptr<std::atomic<uint8_t>[]> pub_;
 };
+
+// コピーは順番に完了するため、バッチ内の最後の routed entry の直後を返す（なければ begin）
+// 呼び出し側は先に issuer が end までの発行・間引きを確定するのを待つ
+template <class Entry>
+size_t needed_end(const std::vector<Entry>& seq, size_t begin, size_t end, const RouteGate& gate) {
+    while (end > begin && gate.unrouted(seq[end - 1].l, seq[end - 1].e)) --end;
+    return end;
+}
 
 // The walk's operations as six callables (prefill.cpp passes lambdas; a test may pass any type with these members).
 template <class C, class S, class L, class D, class I, class Y>

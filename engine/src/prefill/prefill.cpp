@@ -4768,9 +4768,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         }();
         // STRATA_PREFILL_ROUTED_STREAM=1 (opt-in, routed_stream.hpp): the issuer keeps at most a few copies queued
         // ahead of the link (STRATA_PREFILL_ROUTED_STREAM_DEPTH, default 16), each layer's routing is published once
-        // its router has run (host grouping below), and an entry not yet issued that no token of the chunk routes to
-        // is dropped.  Routed entries are copied as below, into the same slots: the same bits.  The threaded issuer
-        // on one GPU only (no peer prompt ring), and not with STRATA_PREFILL_COPY_EVENT_EVERY > 1 or
+        // its router has run (host or fused grouping below), and an entry not yet issued that no token of the chunk routes to
+        // is dropped.  Routed entries are copied as below, into the same slots: the same bits. The threaded issuer
+        // works on each layer-split stage with its own gate (no peer prompt ring), and not with STRATA_PREFILL_COPY_EVENT_EVERY > 1 or
         // STRATA_PREFILL_COPY_WAIT_DEDUPE=1, whose copy records the routed walk does not write (routed_stream::eligible);
         // unset, nothing here runs and the loop below is the walk.  Declared
         // before the issuer thread, so they outlive it on every return (IssuerJoin joins it first).
@@ -4779,7 +4779,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         const bool rs_on = rs_env && routed_stream::eligible(
             stream_all, issuer_on, m.pp != nullptr, copy_event_every, copy_wait_dedupe);
         routed_stream::RouteGate rs_gate;
-        size_t rs_dropped = 0;
+        const bool rs_trace = rs_on && std::getenv("STRATA_TRACE") != nullptr;
+        size_t rs_dropped = 0, rs_copied_bytes = 0, rs_d2h_calls = 0;
+        double rs_d2h_ms = 0;
         if (rs_on) {
             rs_gate.reset(g.n_layers, (int32_t) m.g->n_expert);
             if (static bool said = false; !said) {
@@ -4842,6 +4844,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             const StreamEntry& en = seq[idx];
                             const auto th = Clock::now();
                             const size_t bytes = (size_t) lay0.blob_bytes(en.l);
+                            if (rs_trace) rs_copied_bytes += bytes;
                             if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
                             if (en.job < 0) {
                                 cudaMemcpyAsync(m.stage_dev[sl], en.blob, bytes, cudaMemcpyHostToDevice, m.copy);
@@ -5772,9 +5775,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         fused::group(m.ids, T * K, (int) K, (int) m.g->n_expert, m.GU, m.slot_dev, m.src_dev, m.cs);
                         if (rs_on) {
                             // grouping の先頭テーブルだけを取得し、未発行の転送を issuer が間引けるようにする
+                            const auto d2h_start = rs_trace ? Clock::now() : Clock::time_point{};
                             if (m.up_ring.d2h_sync(m.cnt.data(), m.GU, m.cnt.size() * sizeof(int32_t), cs) != cudaSuccess) {
                                 err = "prefill: fused routing counts download failed";
                                 return false;
+                            }
+                            if (rs_trace) {
+                                rs_d2h_ms += ms_since(d2h_start);
+                                ++rs_d2h_calls;
                             }
                             rs_gate.publish(l, m.cnt.data());
                         }
@@ -5824,9 +5832,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 // one copy stream, in order: the batch's last blob covers the others
                                 pt.mark(kPfWaitCopy, cs);
                                 wait_issued(k - 1);
-                                size_t needed = k;
                                 // 間引いた slot の古いイベントでは、このバッチの転送完了を待てない
-                                while (rs_on && needed > k0 && rs_gate.unrouted(l, seq[needed - 1].e)) --needed;
+                                const size_t needed = rs_on ? routed_stream::needed_end(seq, k0, k, rs_gate) : k;
                                 if (needed > k0) {
                                     wait_copied(needed - 1, (needed - 1) % (size_t) m.ring);
                                 }
@@ -7745,10 +7752,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             stats_.ms_experts_host += iss_ms;
             stats_.experts_streamed += iss_streamed;
             stats_.experts_dma += iss_dma;
-            if (rs_on && std::getenv("STRATA_TRACE")) {
+            if (rs_trace) {
+                size_t planned_bytes = 0;
+                for (int64_t l = LB; l < LE; ++l)
+                    planned_bytes += (seq_start[(size_t) l + 1] - seq_start[(size_t) l]) * (size_t) lay0.blob_bytes(l);
                 std::fprintf(stderr, "strata trace: routed stream: chunk from token %lld (%lld tokens): %lld of %zu ring entries "
-                                     "copied, %zu dropped (no token routes to them), depth %d\n", (long long) p0, (long long) T,
-                             (long long) iss_streamed, seq.size(), rs_dropped, rs_depth);
+                                     "copied, %zu dropped (no token routes to them), depth %d; GPU %d, %zu bytes dropped, "
+                                     "routing d2h_sync %.3f ms (%zu calls)\n", (long long) p0, (long long) T,
+                             (long long) iss_streamed, seq.size(), rs_dropped, rs_depth, m.device,
+                             planned_bytes - rs_copied_bytes, rs_d2h_ms, rs_d2h_calls);
                 std::fflush(stderr);
             }
             if (copy_wait_dedupe && pt.on)
