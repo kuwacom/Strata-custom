@@ -33,7 +33,7 @@ flock --close /tmp/strata-gpu.lock scripts/rtx4060ti/start-server.sh \
 
 - **チャンク拡大と KV prefetch:** expert の再転送が減ります。`~/work/results/stage1/stage1.md`、`settings.md` の 16K〜512K では、両設定を合わせて 1 GPU +76.4〜141.0%、2 GPU +22.2〜81.1%。KV prefetch は RAM から移す KV があるときに働きます。
 - **HC 作業域共用と routed stream:** HC は作業域を共有して VRAM を空け、routed stream は選ばれなかった expert のうち未転送のものを送らない仕組みです。HC の選定条件に合わせて CPU prefill share は off、2 GPU は検証済みの 24 層ずつの分割です。`~/work/results/s2-prefill/table.md`、`~/work/results/integrated/grid.md` と `RUNBOOK.md` を参照。後者の stage1 構成比は 32K / 128K の順に、1 GPU +2.38% / +20.51%、2 GPU +9.27% / +11.56% です。2 GPU の HC と routed の効果はほぼ加算でした。
-- **実チャンク:** `auto` は空き VRAM などに合わせて上限を切り下げます。統合測定の起動時上限は 32K / 128K の順に 1 GPU 26,624 / 26,112、2 GPU 16,384 / 16,384 トークン。実際のリクエストでは短い末尾を避けるため、さらに小さく分割することがあります。
+- **実チャンク:** `auto` は空き VRAM などに合わせて上限を切り下げます。プリセット初回起動の実上限は 32K / 128K の順に 1 GPU 31,232 / 29,952、2 GPU 16,384 / 16,384 トークン（`~/work/results/custom-adopt/first-attempt/`）。統合格子の K1 条件では 1 GPU は 26,624 / 26,112 でした。リクエスト中は短い末尾を避けるため、さらに小さく分割することがあります。
 - **T3:** `STRATA_SELECT_LONG` は Ada でエンジンの既定が on。65,536 セル以降の decode に適用され、プリセットからは上書きしません。512K decode は 1 GPU +5.44%、2 GPU +7.81%（`~/work/results/s2-qsa2/table.md`）。
 - **QSAB:** FP16 スコアの選択境界だけを高精度で再計算します。2 GPU・512K prefill で +11.92%、測定範囲の選択集合 100% 一致、品質ゲート合格（`~/work/results/s2-qsab/report.md`）。+11.92% は routed stream との併用値ではありません。併用比較は `~/work/results/integrated/qsab.md` を参照し、通常の `2gpu` には追加しません。
 
