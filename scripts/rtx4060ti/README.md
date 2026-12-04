@@ -1,0 +1,42 @@
+# RTX 4060 Ti プリセット
+
+Linux 上の RTX 4060 Ti 16 GiB で、Unsloth Qwen3.8-Flash-Next `UD-IQ4_XS-v31` を 1 リクエストずつ実行する構成です。KV は `int8` のままです。
+
+## 起動
+
+このブランチのエンジンを含む CUDA イメージを用意します。配布版イメージには、2 GPU の fused expert 転送や QSAB の変更が含まれません。ビルド方法は [Docker ガイド](../../docs/DOCKER.md#build-it-yourself)を参照してください。`r02gpu01` では、エンジンのソースが同じ `1492fce93` のローカルイメージを再利用できます。
+
+```bash
+export STRATA_IMAGE=strata:integ-qsab-1492fce93-sm89  # ビルドしたローカルタグに置き換える
+: "${STRATA_MODELS_DIR:?GGUF を格納する親ディレクトリを指定}"
+export STRATA_DATA_DIR="$HOME/strata-rtx4060ti-data"
+export STRATA_API_KEY_FILE="$STRATA_DATA_DIR/api-key"
+mkdir -p "$STRATA_DATA_DIR"
+# 初回だけ生成。以後は同じキーを使う
+if [[ ! -e $STRATA_API_KEY_FILE ]]; then
+    (umask 077; openssl rand -hex 24 > "$STRATA_API_KEY_FILE")
+fi
+
+flock --close /tmp/strata-gpu.lock scripts/rtx4060ti/start-server.sh \
+    1gpu 32768 qwen38-ud-iq4-xs-v31
+```
+
+引数はプリセット、コンテキスト長、`STRATA_MODELS_DIR` 直下の全 GGUF シャードが入ったディレクトリ名です。GPU 0 と 1 を使うには `2gpu`、QSAB も試すには `2gpu-qsab` を明示します。Docker の起動処理が `strata launch` を呼び出します。接続先は `127.0.0.1:8080`、変更する場合は `STRATA_PORT` を指定します。停止は Ctrl+C または `docker stop strata-rtx4060ti-1gpu`（末尾はプリセット名）です。
+
+## 設定と測定結果
+
+| プリセット | prefill 上限 | KV prefetch / HC 作業域共用 | routed stream | QSAB |
+| --- | --- | --- | --- | --- |
+| `1gpu` | `auto:32768` | on / on | off | off |
+| `2gpu` | `auto:16384` | on / on | on | off |
+| `2gpu-qsab` | `auto:16384` | on / on | on | `FP16=2`、`BOUNDARY=0.002` |
+
+- **チャンク拡大と KV prefetch:** expert の再転送が減ります。`~/work/results/stage1/stage1.md`、`settings.md` の 16K〜512K では、両設定を合わせて 1 GPU +76.4〜141.0%、2 GPU +22.2〜81.1%。KV prefetch は RAM から移す KV があるときに働きます。
+- **HC 作業域共用と routed stream:** HC は作業域を共有して VRAM を空け、routed stream は選ばれなかった expert のうち未転送のものを送らない仕組みです。HC の選定条件に合わせて CPU prefill share は off、2 GPU は検証済みの 24 層ずつの分割です。`~/work/results/s2-prefill/table.md`、`~/work/results/integrated/grid.md` と `RUNBOOK.md` を参照。後者の stage1 構成比は 32K / 128K の順に、1 GPU +2.38% / +20.51%、2 GPU +9.27% / +11.56% です。2 GPU の HC と routed の効果はほぼ加算でした。
+- **実チャンク:** `auto` は空き VRAM などに合わせて上限を切り下げます。統合測定の起動時上限は 32K / 128K の順に 1 GPU 26,624 / 26,112、2 GPU 16,384 / 16,384 トークン。実際のリクエストでは短い末尾を避けるため、さらに小さく分割することがあります。
+- **T3:** `STRATA_SELECT_LONG` は Ada でエンジンの既定が on。65,536 セル以降の decode に適用され、プリセットからは上書きしません。512K decode は 1 GPU +5.44%、2 GPU +7.81%（`~/work/results/s2-qsa2/table.md`）。
+- **QSAB:** FP16 スコアの選択境界だけを高精度で再計算します。2 GPU・512K prefill で +11.92%、測定範囲の選択集合 100% 一致、品質ゲート合格（`~/work/results/s2-qsab/report.md`）。+11.92% は routed stream との併用値ではありません。併用比較は `~/work/results/integrated/qsab.md` を参照し、通常の `2gpu` には追加しません。
+
+## 対象外
+
+MTP、DFlash2、N-gram 投機（suffix/lookup）、近似ルーティング（`ROUTE_TAIL_SKIP`、`STRATA_DECODE_ROUTE_*`）、KV の低精度化、OC・電力上限の変更は取り入れません。チャンクの分け方が変わるため、生成結果のビット一致は保証しません。
