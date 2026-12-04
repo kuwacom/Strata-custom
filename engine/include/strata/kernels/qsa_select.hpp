@@ -79,7 +79,12 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
 /// packed は active_blocks - 1 行、各行 idx_dim 要素。nullptr なら通常の読み込み
 bool qsa_block_scores_tc_packed(const float* pooled, const uint16_t* packed, const float* dead, const float* q_idx,
                                 const int32_t* steps, int64_t nq, int64_t max_blocks, const QsaShapes& s,
-                                float* scores, void* stream, int64_t active_blocks);
+                                float* scores, void* stream, int64_t active_blocks, bool force_fp32 = false);
+
+/// FP16 の選択境界を 3xTF32 で再計算する CUDA 経路。scratch は nq + ceil(nq/16) 個の device int を持つ
+bool qsa_block_topk_fp16_boundary(const float* pooled, const float* q_idx, float* scores, const int32_t* steps,
+                                  int64_t nq, int64_t max_blocks, int64_t cap, int32_t* ids, void* scratch,
+                                  void* stream, int64_t active_blocks, float band);
 
 /// ids [nq, cap] (cells, ascending); `cap` >= the largest selection width.
 void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,

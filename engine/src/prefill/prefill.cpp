@@ -5376,9 +5376,18 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         const char* v = std::getenv("STRATA_QSA_PREFILL_FP16");
                         return v && std::strcmp(v, "2") == 0;
                     }();
+                    static const float fp16_band = [] {
+                        const char* v = std::getenv("STRATA_QSA_PREFILL_FP16_BOUNDARY");
+                        const float band = v ? std::strtof(v, nullptr) : 0.0f;
+                        return band > 0.0f && band < 0.1f ? band : 0.0f;
+                    }();
                     uint16_t* packed = nullptr;
+                    const size_t boundary_bytes = pack_keys && fp16_band > 0.0f
+                        ? (size_t) (m.sel_batch + (m.sel_batch + 15) / 16) * sizeof(int) : 0;
+                    void* boundary = boundary_bytes != 0
+                        ? reinterpret_cast<uint8_t*>(m.attn) + ((tp_bytes - boundary_bytes) & ~uint64_t(3)) : nullptr;
                     const int64_t key_count = tp_nbid * s.idx_dim;
-                    if (pack_keys && !tp_on && !old_sel && T > m.sel_batch && (uint64_t) key_count * sizeof(uint16_t) <= tp_bytes) {
+                    if (pack_keys && !tp_on && !old_sel && T > m.sel_batch && (uint64_t) key_count * sizeof(uint16_t) + boundary_bytes <= tp_bytes) {
                         // 全クエリタイルで同じキーを読むため、注意の一時領域にこの層の FP16 キーを一度だけ作る
                         packed = reinterpret_cast<uint16_t*>(m.attn);
                         to_f16(st.idx_pooled, packed, key_count, m.cs);
@@ -5413,8 +5422,17 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         if (!tp_call && !tc_call)
                             strata::kernels::qsa_block_scores(st.idx_pooled, st.idx_dead, m.q_idx + t0 * kIdxQW, steps0, nb,
                                                               m.max_blocks, s, m.sel_scores, m.cs, active);
-                        strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, m.max_blocks, m.cap, s,
-                                                        m.sel_ids + t0 * m.cap, m.cs, active);
+                        bool boundary_selected = false;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+                        if (tc_call && boundary != nullptr) {
+                            boundary_selected = strata::kernels::qsa_block_topk_fp16_boundary(st.idx_pooled,
+                                m.q_idx + t0 * kIdxQW, m.sel_scores, steps0, nb, m.max_blocks, m.cap,
+                                m.sel_ids + t0 * m.cap, boundary, m.cs, active, fp16_band);
+                        }
+#endif
+                        if (!boundary_selected)
+                            strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, m.max_blocks, m.cap, s,
+                                                            m.sel_ids + t0 * m.cap, m.cs, active);
 #if !defined(STRATA_GPU_METAL)
                         // STRATA_SELECT_TWO_PASS_CHECK=1 (diagnostic, one GPU): today's scores and ids for the same
                         // queries, compared with the two-pass ones (counts at the prompt's end).  Their buffers are the

@@ -916,8 +916,9 @@ __device__ int g_tk_fail[TS_MAXQ];   // block_topk_sample_kernel: 1 = the query 
 template <bool ONLY_FAILED = false>
 __global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __restrict__ scores,
                                                                const int32_t* __restrict__ steps, int64_t max_blocks,
-                                                               int64_t cap, int32_t* __restrict__ ids) {
-    if (ONLY_FAILED && !g_tk_fail[blockIdx.x]) return;
+                                                               int64_t cap, int32_t* __restrict__ ids,
+                                                               const int* failed = nullptr) {
+    if (ONLY_FAILED && !(failed ? failed[blockIdx.x] : g_tk_fail[blockIdx.x])) return;
     __shared__ int hist[TK_T / 32][256];
     __shared__ int s_gt[TK_T / 32], s_eq[TK_T / 32];
     __shared__ int s_digit, s_above;
@@ -2368,11 +2369,12 @@ void qsa_block_scores_rows(const QsaScoreRows& rows, const float* q_idx, const i
 
 bool qsa_block_scores_tc_packed(const float* pooled, const uint16_t* packed, const float* dead, const float* q_idx,
                                 const int32_t* steps, int64_t nq, int64_t max_blocks, const QsaShapes& s,
-                                float* scores, void* stream, int64_t active_blocks) {
+                                float* scores, void* stream, int64_t active_blocks, bool force_fp32) {
     if (nq <= 0) return true;
     if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R || nq > 65535 * TC_QT) return false;
 #if defined(__HIPCC__)
     (void) packed;
+    (void) force_fp32;
     // AMD: the gfx12 (RDNA4) WMMA scorer, opt-in (STRATA_SELECT_WMMA=1): it selects slightly differently from the warp
     // kernel (254/256 queries the same), so the default keeps the warp kernel; every other target keeps it too (false)
     static const bool wmma_on = [] {
@@ -2495,7 +2497,7 @@ bool qsa_block_scores_tc_packed(const float* pooled, const uint16_t* packed, con
     if (packed != nullptr) {
         block_scores_tc_kernel<true, true><<<grid, 128, bytes / 2, (cudaStream_t) stream>>>(
             nullptr, reinterpret_cast<const uint2*>(packed), q_idx, steps, nq, max_blocks, reach, scores);
-    } else if (fp16_scores) {
+    } else if (fp16_scores && !force_fp32) {
         block_scores_tc_kernel<true><<<grid, 128, bytes / 2, (cudaStream_t) stream>>>(pooled, nullptr, q_idx, steps, nq,
                                                                                      max_blocks, reach, scores);
     } else {
@@ -2892,6 +2894,50 @@ constexpr int TS_STRIDE = 32, TS_CAP = 4096;
 // The candidate budget, the threshold and the emit are unchanged, so the ids stay the reference's.
 constexpr int TS_STRIDE_MAX = 128;
 
+// 行と列を基準カーネルに揃え、同じ 3xTF32 の積和順序で再計算する
+__device__ __forceinline__ void score_tc_residue(const float* pooled, const float* sq, int bcol, int row,
+                                                float (&acc)[IDX_HEADS][4]) {
+    const int lane = threadIdx.x & 31, gid = lane >> 2, tig = lane & 3;
+    const bool mine0 = gid == (row & 7) && row < 8, mine1 = gid == (row & 7) && row >= 8;
+    const float* kr = pooled + (int64_t) (bcol >= 0 ? bcol : 0) * IDX_DIM;
+#pragma unroll
+    for (int h = 0; h < IDX_HEADS; ++h) acc[h][0] = acc[h][1] = acc[h][2] = acc[h][3] = 0.f;
+#pragma unroll 4
+    for (int k0 = 0; k0 < IDX_DIM; k0 += 8) {
+        const float kx0 = bcol >= 0 ? kr[k0 + tig] : 0.f, kx1 = bcol >= 0 ? kr[k0 + tig + 4] : 0.f;
+        uint32_t bh[2], bl[2];
+        bh[0] = tf32_hi(kx0);
+        bh[1] = tf32_hi(kx1);
+        bl[0] = tf32_hi(kx0 - __uint_as_float(bh[0]));
+        bl[1] = tf32_hi(kx1 - __uint_as_float(bh[1]));
+#pragma unroll
+        for (int h = 0; h < IDX_HEADS; ++h) {
+            const float* qa = sq + h * IDX_DIM + k0 + tig;
+            const float x0 = mine0 ? qa[0] : 0.f, x1 = mine1 ? qa[0] : 0.f;
+            const float x2 = mine0 ? qa[4] : 0.f, x3 = mine1 ? qa[4] : 0.f;
+            uint32_t ah[4], al[4];
+            ah[0] = tf32_hi(x0); ah[1] = tf32_hi(x1); ah[2] = tf32_hi(x2); ah[3] = tf32_hi(x3);
+            al[0] = tf32_hi(x0 - __uint_as_float(ah[0]));
+            al[1] = tf32_hi(x1 - __uint_as_float(ah[1]));
+            al[2] = tf32_hi(x2 - __uint_as_float(ah[2]));
+            al[3] = tf32_hi(x3 - __uint_as_float(ah[3]));
+            mma_tf32(acc[h], al, bh);
+            mma_tf32(acc[h], ah, bl);
+            mma_tf32(acc[h], ah, bh);
+        }
+    }
+}
+
+__device__ __forceinline__ float score_tc_residue_sum(const float (&acc)[IDX_HEADS][4], int row, int jj) {
+    float score = 0.0f;
+#pragma unroll
+    for (int h = 0; h < IDX_HEADS; ++h) {
+        const float d = row >= 8 ? (jj ? acc[h][3] : acc[h][2]) : (jj ? acc[h][1] : acc[h][0]);
+        score += d > 0.0f ? d : 0.0f;
+    }
+    return score;
+}
+
 __device__ __forceinline__ int ts_block_scan(int v, int* s_w) {   // exclusive scan over the CTA's TK_T threads
     const int t = threadIdx.x, lane = t & 31, w = t >> 5;
     int x = v;
@@ -2912,9 +2958,13 @@ __device__ __forceinline__ int ts_block_scan(int v, int* s_w) {   // exclusive s
     return r;
 }
 
+template<bool Refine = false>
 __global__ void __launch_bounds__(TK_T) block_topk_sample_kernel(const float* __restrict__ scores,
                                                                  const int32_t* __restrict__ steps, int64_t max_blocks,
-                                                                 int64_t cap, int32_t* __restrict__ ids) {
+                                                                 int64_t cap, int32_t* __restrict__ ids,
+                                                                 const float* pooled = nullptr, const float* q_idx = nullptr,
+                                                                 float band = 0.0f, int* failed = nullptr,
+                                                                 int* tiles = nullptr) {
     __shared__ uint32_t s_key[TS_CAP];
     __shared__ int32_t s_idx[TS_CAP];
     __shared__ int hist[256];
@@ -2925,8 +2975,17 @@ __global__ void __launch_bounds__(TK_T) block_topk_sample_kernel(const float* __
     const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid], width = st[kStepWidth];
     int32_t* out = ids + qi * cap;
     const int t = threadIdx.x;
+    auto fallback = [&] {
+        if (t != 0) return;
+        if constexpr (Refine) {
+            failed[qi] = 1;
+            atomicExch(tiles + qi / TC_QT, 1);
+        } else {
+            g_tk_fail[qi] = 1;
+        }
+    };
     if (n_kv <= width) {
-        if (t == 0) g_tk_fail[qi] = 0;
+        if constexpr (!Refine) if (t == 0) g_tk_fail[qi] = 0;
         for (int64_t j = t; j < n_kv; j += TK_T) out[j] = (int32_t) j;
         return;
     }
@@ -2936,7 +2995,7 @@ __global__ void __launch_bounds__(TK_T) block_topk_sample_kernel(const float* __
     int ts = TS_STRIDE;                           // the sampling stride: a function of nb, so uniform over the CTA
     while (ts < TS_STRIDE_MAX && nb > (int64_t) TS_CAP * ts) ts <<= 1;
     const int ns = (int) ((nb + ts - 1) / ts);
-    if (ns > TS_CAP) { if (t == 0) g_tk_fail[qi] = 1; return; }
+    if (ns > TS_CAP) { fallback(); return; }
     // 1. the bound: the KS-th largest of every ts-th block's key (a block without cells counts as the smallest key)
     for (int i = t; i < ns; i += TK_T) {
         const int64_t b = (int64_t) i * ts;
@@ -2968,7 +3027,8 @@ __global__ void __launch_bounds__(TK_T) block_topk_sample_kernel(const float* __
         need = s_above;
         __syncthreads();
     }
-    const uint32_t lb = prefix;
+    const uint32_t lb = Refine && prefix >= 0x80000000u
+        ? order_key(__uint_as_float(prefix & 0x7fffffffu) * (1.0f - 2.0f * band)) : prefix;
     // 2. one read of every block: the candidates (key >= LB) and their cells
     if (t == 0) { s_cnt = 0; s_cells = 0; }
     __syncthreads();
@@ -2985,35 +3045,85 @@ __global__ void __launch_bounds__(TK_T) block_topk_sample_kernel(const float* __
     __syncthreads();
     const int n = s_cnt;
     if (n > TS_CAP || s_cells < width) {   // the bound was too low or too high: the wide kernel takes this query
-        if (t == 0) g_tk_fail[qi] = 1;
+        fallback();
         return;
     }
-    if (t == 0) g_tk_fail[qi] = 0;
+    if constexpr (!Refine) if (t == 0) g_tk_fail[qi] = 0;
     // 3. block_topk_kernel's threshold over the candidates (weighted)
-    prefix = 0;
-    int above = 0;
-    for (int shift = 24; shift >= 0; shift -= 8) {
-        for (int i = t; i < 256; i += TK_T) hist[i] = 0;
-        __syncthreads();
-        const uint32_t hi_mask = shift == 24 ? 0u : (0xffffffffu << (shift + 8));
-        for (int i = t; i < n; i += TK_T) {
-            const uint32_t k = s_key[i];
-            if ((k & hi_mask) == (prefix & hi_mask)) atomicAdd(&hist[(k >> shift) & 255], weight(s_idx[i]));
-        }
-        __syncthreads();
-        if (t == 0) {
-            int cum = above, d = 255;
-            for (; d > 0; --d) {
-                if (cum + hist[d] >= width) break;
-                cum += hist[d];
+    int above;
+    auto threshold = [&] {
+        prefix = 0;
+        above = 0;
+        for (int shift = 24; shift >= 0; shift -= 8) {
+            for (int i = t; i < 256; i += TK_T) hist[i] = 0;
+            __syncthreads();
+            const uint32_t hi_mask = shift == 24 ? 0u : (0xffffffffu << (shift + 8));
+            for (int i = t; i < n; i += TK_T) {
+                const uint32_t k = s_key[i];
+                if ((k & hi_mask) == (prefix & hi_mask)) atomicAdd(&hist[(k >> shift) & 255], weight(s_idx[i]));
             }
-            s_digit = d;
-            s_above = cum;
+            __syncthreads();
+            if (t == 0) {
+                int cum = above, d = 255;
+                for (; d > 0; --d) {
+                    if (cum + hist[d] >= width) break;
+                    cum += hist[d];
+                }
+                s_digit = d;
+                s_above = cum;
+            }
+            __syncthreads();
+            prefix |= (uint32_t) s_digit << shift;
+            above = s_above;
+            __syncthreads();
+        }
+    };
+    threshold();
+    if constexpr (Refine) {
+        const float cutoff = __uint_as_float(prefix & 0x7fffffffu);
+        const float lo = cutoff * (1.0f - band), hi = cutoff * (1.0f + band);
+        if (!(cutoff <= FLT_MAX) || order_key(lo) < lb) { fallback(); return; }
+        constexpr int BandCap = 128;
+        __shared__ int band_count[8], band_pos[8][BandCap];
+        __shared__ __align__(16) float sq[IDX_HEADS * IDX_DIM];
+        if (t < 8) band_count[t] = 0;
+        if (t < IDX_HEADS * IDX_DIM) sq[t] = q_idx[qi * IDX_HEADS * IDX_DIM + t];
+        __syncthreads();
+        const uint32_t low_key = order_key(lo), high_key = order_key(hi);
+        for (int i = t; i < n; i += TK_T) {
+            const int b = s_idx[i];
+            // 端数のブロックは既に高精度で計算されている
+            if (b < n_bid && s_key[i] >= low_key && s_key[i] <= high_key) {
+                const int r = b & 7;
+                const int pos = atomicAdd(&band_count[r], 1);
+                if (pos < BandCap) band_pos[r][pos] = i;
+            }
         }
         __syncthreads();
-        prefix |= (uint32_t) s_digit << shift;
-        above = s_above;
-        __syncthreads();
+        int tiles_needed = 0;
+        for (int r = 0; r < 8; ++r) tiles_needed = max(tiles_needed, band_count[r]);
+        if (tiles_needed > BandCap) { fallback(); return; }
+        if (tiles_needed != 0) {
+            const int lane = t & 31, gid = lane >> 2, tig = lane & 3;
+            const int row = (int) (qi % TC_QT);
+            for (int j = t >> 5; j < tiles_needed; j += TK_T / 32) {
+                const int b = j < band_count[gid] ? s_idx[band_pos[gid][j]] : -1;
+                float acc[IDX_HEADS][4];
+                score_tc_residue(pooled, sq, b, row, acc);
+                if (gid == (row & 7)) {
+#pragma unroll
+                    for (int jj = 0; jj < 2; ++jj) {
+                        const int col = 2 * tig + jj;
+                        if (j < band_count[col])
+                            s_key[band_pos[col][j]] = order_key(score_tc_residue_sum(acc, row, jj));
+                    }
+                }
+            }
+            __syncthreads();
+            threshold();
+            // 補正後の閾値がバンドから外れた場合、未補正のブロックとの比較をやり直す
+            if (prefix < low_key || prefix > high_key) { fallback(); return; }
+        }
     }
     const uint32_t thr = prefix;
     const int eq_budget = (int) (width - above);
@@ -3751,50 +3861,18 @@ __global__ void __launch_bounds__(128) tp_rescore_kernel(const float* __restrict
     int ntile = 0;
     for (int r = 0; r < 8; ++r) ntile = max(ntile, s_cnt[r]);
     const int row = (int) (qi % TC_QT);
-    const bool mine0 = gid == (row & 7) && row < 8, mine1 = gid == (row & 7) && row >= 8;
     const int* lst = ids + qi * 8 * tp::kResCap;
     for (int j = warp; j < ntile; j += 4) {
         const int bcol = j < s_cnt[gid] ? lst[gid * tp::kResCap + j] : -1;   // this lane's column: gid
-        const float* kr = pooled + (int64_t) (bcol >= 0 ? bcol : 0) * IDX_DIM;
         float acc[IDX_HEADS][4];
-#pragma unroll
-        for (int h = 0; h < IDX_HEADS; ++h) acc[h][0] = acc[h][1] = acc[h][2] = acc[h][3] = 0.f;
-#pragma unroll 4
-        for (int k0 = 0; k0 < IDX_DIM; k0 += 8) {
-            const float kx0 = bcol >= 0 ? kr[k0 + tig] : 0.f, kx1 = bcol >= 0 ? kr[k0 + tig + 4] : 0.f;
-            uint32_t bh[2], bl[2];
-            bh[0] = tf32_hi(kx0);
-            bh[1] = tf32_hi(kx1);
-            bl[0] = tf32_hi(kx0 - __uint_as_float(bh[0]));
-            bl[1] = tf32_hi(kx1 - __uint_as_float(bh[1]));
-#pragma unroll
-            for (int h = 0; h < IDX_HEADS; ++h) {
-                const float* qa = sq + h * IDX_DIM + k0 + tig;
-                const float x0 = mine0 ? qa[0] : 0.f, x1 = mine1 ? qa[0] : 0.f;
-                const float x2 = mine0 ? qa[4] : 0.f, x3 = mine1 ? qa[4] : 0.f;
-                uint32_t ah[4], al[4];
-                ah[0] = tf32_hi(x0); ah[1] = tf32_hi(x1); ah[2] = tf32_hi(x2); ah[3] = tf32_hi(x3);
-                al[0] = tf32_hi(x0 - __uint_as_float(ah[0]));
-                al[1] = tf32_hi(x1 - __uint_as_float(ah[1]));
-                al[2] = tf32_hi(x2 - __uint_as_float(ah[2]));
-                al[3] = tf32_hi(x3 - __uint_as_float(ah[3]));
-                mma_tf32(acc[h], al, bh);
-                mma_tf32(acc[h], ah, bl);
-                mma_tf32(acc[h], ah, bh);
-            }
-        }
+        score_tc_residue(pooled, sq, bcol, row, acc);
         if (gid == (row & 7)) {                       // row `row`, columns 2 tig and 2 tig + 1
 #pragma unroll
             for (int jj = 0; jj < 2; ++jj) {
                 const int c = 2 * tig + jj;
                 if (j >= s_cnt[c]) continue;
                 const int64_t b = lst[c * tp::kResCap + j];
-                float score = 0.0f;
-#pragma unroll
-                for (int h = 0; h < IDX_HEADS; ++h) {
-                    const float d = row >= 8 ? (jj ? acc[h][3] : acc[h][2]) : (jj ? acc[h][1] : acc[h][0]);
-                    score += d > 0.0f ? d : 0.0f;
-                }
+                const float score = score_tc_residue_sum(acc, row, jj);
                 out[qi * max_blocks + b] = score;
             }
         }
@@ -3994,6 +4072,28 @@ bool tp_device_ok() {
     return ok[dev] == 1;
 }
 }  // namespace
+
+bool qsa_block_topk_fp16_boundary(const float* pooled, const float* q_idx, float* scores, const int32_t* steps,
+                                  int64_t nq, int64_t max_blocks, int64_t cap, int32_t* ids, void* scratch,
+                                  void* stream, int64_t active_blocks, float band) {
+    if (!tp_device_ok()) return false;
+    const auto st = (cudaStream_t) stream;
+    int* failed = static_cast<int*>(scratch);
+    int* tiles = failed + nq;
+    const unsigned qtiles = (unsigned) ((nq + TC_QT - 1) / TC_QT);
+    const cudaError_t init = cudaMemsetAsync(failed, 0, (nq + qtiles) * sizeof(int), st);
+    if (init != cudaSuccess) { std::fprintf(stderr, "qsa boundary: %s\n", cudaGetErrorString(init)); std::exit(1); }
+    block_topk_sample_kernel<true><<<(unsigned) nq, TK_T, 0, st>>>(scores, steps, max_blocks, cap, ids, pooled,
+                                                                  q_idx, band, failed, tiles);
+    const int64_t ranges = (active_blocks + TC_NB * TC_ITER - 1) / (TC_NB * TC_ITER);
+    const int bytes = (TC_QT * TC_QS + TC_NB * TC_KS) * (int) sizeof(float);
+    tp_full_kernel<<<dim3((unsigned) std::min<int64_t>(ranges, 32), qtiles), 128, bytes, st>>>(
+        pooled, q_idx, steps, nq, max_blocks, active_blocks, tiles, scores);
+    block_topk_wide_kernel<true><<<(unsigned) nq, TK_T, 0, st>>>(scores, steps, max_blocks, cap, ids, failed);
+    const cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) { std::fprintf(stderr, "qsa boundary: %s\n", cudaGetErrorString(err)); std::exit(1); }
+    return true;
+}
 
 bool qsa_two_pass_on() {
     static two_pass::RequestStatus status(std::getenv("STRATA_SELECT_TWO_PASS"));
