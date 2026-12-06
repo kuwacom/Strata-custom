@@ -18,25 +18,30 @@ if [[ ! -e $STRATA_API_KEY_FILE ]]; then
 fi
 
 flock --close /tmp/strata-gpu.lock scripts/rtx4060ti/start-server.sh \
-    1gpu 32768 qwen38-ud-iq4-xs-v31
+    1gpu-qsab 32768 qwen38-ud-iq4-xs-v31
 ```
 
-引数はプリセット、コンテキスト長、`STRATA_MODELS_DIR` 直下の全 GGUF シャードが入ったディレクトリ名です。GPU 0 と 1 を使うには `2gpu`、QSAB も試すには `2gpu-qsab` を明示します。Docker の起動処理が `strata launch` を呼び出します。接続先は `127.0.0.1:8080`、変更する場合は `STRATA_PORT` を指定します。停止は Ctrl+C または `docker stop strata-rtx4060ti-1gpu`（末尾はプリセット名）です。
+引数はプリセット、コンテキスト長、`STRATA_MODELS_DIR` 直下の全 GGUF シャードが入ったディレクトリ名、任意の起動モードです。QSAB を使うには 1 GPU では `1gpu-qsab`、2 GPU では `2gpu` を選びます。`1gpu` と `2gpu-no-qsab` は QSAB 無効です。
+
+起動モードの既定は MTP なしの `safe` です。decode 速度を優先する場合は第 4 引数に `fast` を指定すると、MTP が有効になります（`spec=4`、`spec-min-p=0.5`）。2 GPU の同日測定では、`fast` の prefill は `safe` より約 4〜9% 遅くなりました（32K で -9.1%）。MTP を有効にすると、MTP なしの出力とはビット一致しません。
+
+Docker の起動処理が `strata launch` を呼び出します。接続先は `127.0.0.1:8080`、変更する場合は `STRATA_PORT` を指定します。停止は Ctrl+C または `docker stop strata-rtx4060ti-1gpu-qsab`（末尾はプリセット名）です。
 
 ## 設定と測定結果
 
 | プリセット | prefill 上限 | KV prefetch / HC 作業域共用 | routed stream | QSAB |
 | --- | --- | --- | --- | --- |
 | `1gpu` | `auto:32768` | on / on | off | off |
-| `2gpu` | `auto:16384` | on / on | on | off |
-| `2gpu-qsab` | `auto:16384` | on / on | on | `FP16=2`、`BOUNDARY=0.002` |
+| `1gpu-qsab` | `auto:32768` | on / on | off | `FP16=2`、`BOUNDARY=0.002` |
+| `2gpu`（`2gpu-qsab` も同じ） | `auto:16384` | on / on | on | `FP16=2`、`BOUNDARY=0.002` |
+| `2gpu-no-qsab` | `auto:16384` | on / on | on | off |
 
 - **チャンク拡大と KV prefetch:** expert の再転送が減ります。`~/work/results/stage1/stage1.md`、`settings.md` の 16K〜512K では、両設定を合わせて 1 GPU +76.4〜141.0%、2 GPU +22.2〜81.1%。KV prefetch は RAM から移す KV があるときに働きます。
 - **HC 作業域共用と routed stream:** HC は作業域を共有して VRAM を空け、routed stream は選ばれなかった expert のうち未転送のものを送らない仕組みです。HC の選定条件に合わせて CPU prefill share は off、2 GPU は検証済みの 24 層ずつの分割です。`~/work/results/s2-prefill/table.md`、`~/work/results/integrated/grid.md` と `RUNBOOK.md` を参照。後者の stage1 構成比は 32K / 128K の順に、1 GPU +2.38% / +20.51%、2 GPU +9.27% / +11.56% です。2 GPU の HC と routed の効果はほぼ加算でした。
 - **実チャンク:** `auto` は空き VRAM などに合わせて上限を切り下げます。プリセット初回起動の実上限は 32K / 128K の順に 1 GPU 31,232 / 29,952、2 GPU 16,384 / 16,384 トークン（`~/work/results/custom-adopt/first-attempt/`）。統合格子の K1 条件では 1 GPU は 26,624 / 26,112 でした。リクエスト中は短い末尾を避けるため、さらに小さく分割することがあります。
 - **T3:** `STRATA_SELECT_LONG` は Ada でエンジンの既定が on。65,536 セル以降の decode に適用され、プリセットからは上書きしません。512K decode は 1 GPU +5.44%、2 GPU +7.81%（`~/work/results/s2-qsa2/table.md`）。
-- **QSAB:** FP16 スコアの選択境界だけを高精度で再計算します。2 GPU・512K prefill で +11.92%、測定範囲の選択集合 100% 一致、品質ゲート合格（`~/work/results/s2-qsab/report.md`）。+11.92% は routed stream との併用値ではありません。併用比較は `~/work/results/integrated/qsab.md` を参照し、通常の `2gpu` には追加しません。
+- **QSAB:** FP16 スコアの選択境界だけを高精度で再計算します。統合測定の 512K prefill では、QSAB 無効比で 1 GPU が +15.7%、2 GPU は routed stream 併用で `safe` が +12.5%、`fast` が +11.2% でした。2 GPU の 4K〜128K は両モードで -1.03〜+0.02% の範囲でした（`~/work/results/integrated/qsab.md`）。
 
 ## 対象外
 
-MTP、DFlash2、N-gram 投機（suffix/lookup）、近似ルーティング（`ROUTE_TAIL_SKIP`、`STRATA_DECODE_ROUTE_*`）、KV の低精度化、OC・電力上限の変更は取り入れません。チャンクの分け方が変わるため、生成結果のビット一致は保証しません。
+DFlash2、N-gram 投機（suffix/lookup）、近似ルーティング（`ROUTE_TAIL_SKIP`、`STRATA_DECODE_ROUTE_*`）、KV の低精度化、OC・電力上限の変更は取り入れません。チャンクの分け方が変わるため、生成結果のビット一致は保証しません。
