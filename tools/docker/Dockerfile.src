@@ -54,10 +54,11 @@ RUN set -e; \
     hy4=OFF; [ "$BUILD_HY4" = "1" ] && hy4=ON || true; \
     ink=OFF; [ "$BUILD_INKLING" = "1" ] && ink=ON || true; \
     ling=OFF; lingarch=""; if [ "$BUILD_LING32" = "1" ]; then ling=ON; for a in $(echo "$CUDA_ARCHITECTURES" | tr ';,' '  '); do if [ "$a" -ge 75 ]; then lingarch="$lingarch;${a}-real"; fi; done; lingarch="${lingarch#;};$last-virtual"; fi; \
+    shape_rpath=""; [ "$STRATA_GEOMETRY" = flash_next ] || shape_rpath='-DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_SKIP_BUILD_RPATH=OFF -DCMAKE_INSTALL_RPATH=$ORIGIN'; \
     /venv/bin/cmake -G Ninja -S engine -B build -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_TESTS=OFF \
         -DSTRATA_EXPERIMENTAL_SM60=$sm60 -DSTRATA_BUILD_HY4=$hy4 -DSTRATA_BUILD_INKLING=$ink -DSTRATA_BUILD_LING32=$ling -DLING32_CUDA=$ling "-DLING32_CUDA_ARCH=${lingarch:-86}" \
         -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_PORTABLE=ON -DSTRATA_Q6K_EXPERTS=ON -DSTRATA_BUILD_HY4_FLASH=ON \
-        "-DSTRATA_GEOMETRY=$STRATA_GEOMETRY" "-DCMAKE_CUDA_ARCHITECTURES=${real};${last}-virtual"; \
+        $shape_rpath "-DSTRATA_GEOMETRY=$STRATA_GEOMETRY" "-DCMAKE_CUDA_ARCHITECTURES=${real};${last}-virtual"; \
     . tools/packaging/engine_targets.sh; targets=$(engine_targets /venv/bin/cmake build); \
     [ "$BUILD_HY4" = "1" ] && targets="$targets strata-hy4" || true; \
     [ "$BUILD_INKLING" = "1" ] && targets="$targets strata-inkling" || true; \
