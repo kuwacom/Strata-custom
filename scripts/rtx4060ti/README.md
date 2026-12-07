@@ -4,10 +4,10 @@ Linux 上の RTX 4060 Ti 16 GiB で、Unsloth Qwen3.8-Flash-Next `UD-IQ4_XS-v31`
 
 ## 起動
 
-このブランチのエンジンを含む CUDA イメージを用意します。配布版イメージには、2 GPU の fused expert 転送や QSAB の変更が含まれません。ビルド方法は [Docker ガイド](../../docs/DOCKER.md#build-it-yourself)を参照してください。`r02gpu01` では、エンジンのソースが同じ `1492fce93` のローカルイメージを再利用できます。
+このブランチのエンジンを含む CUDA イメージを用意します。配布版イメージには、2 GPU の fused expert 転送や QSAB の変更が含まれません。ビルド方法は [Docker ガイド](../../docs/DOCKER.md#build-it-yourself)を参照してください。HC up の事前集約を使う場合は、この変更を含むエンジンからイメージをビルドしてください。`r02gpu01` の旧 `1492fce93` イメージには含まれません。
 
 ```bash
-export STRATA_IMAGE=strata:integ-qsab-1492fce93-sm89  # ビルドしたローカルタグに置き換える
+export STRATA_IMAGE=strata:rtx4060ti-local  # ビルドしたローカルタグに置き換える
 : "${STRATA_MODELS_DIR:?GGUF を格納する親ディレクトリを指定}"
 export STRATA_DATA_DIR="$HOME/strata-rtx4060ti-data"
 export STRATA_API_KEY_FILE="$STRATA_DATA_DIR/api-key"
@@ -42,6 +42,11 @@ Docker の起動処理が `strata launch` を呼び出します。接続先は `
 - **T3:** `STRATA_SELECT_LONG` は Ada でエンジンの既定が on。65,536 セル以降の decode に適用され、プリセットからは上書きしません。512K decode は 1 GPU +5.44%、2 GPU +7.81%（`~/work/results/s2-qsa2/table.md`）。
 - **QSAB:** FP16 スコアの選択境界だけを高精度で再計算します。統合測定の 512K prefill では、QSAB 無効比で 1 GPU が +15.7%、2 GPU は routed stream 併用で `safe` が +12.5%、`fast` が +11.2% でした。2 GPU の 4K〜128K は両モードで -1.03〜+0.02% の範囲でした（`~/work/results/integrated/qsab.md`）。
 
+- **HC up の事前集約:** QSAB の `safe`（`1gpu-qsab`、`2gpu`、`2gpu-qsab`）で `STRATA_HC_Q8_MID=1` を設定します。対象の単一トークン CUDA 経路で、既存の作業域を使って HC up の前処理を一度だけ計算します。1/2 GPU・4K〜512K の単独比較では decode の幾何平均が +0.47% でした。
+- **再測定の設定:** 温度 0、`drafting=off`、`STRATA_IQ_MT_MIN=1`、`prompt-cache=0 adapt-swaps=0 pcie-frac=0 expert-cache=3100`、2 GPU は `peer-adapt-swaps=0`。プリセットのチャンクや QSAB 設定は A/B で固定します。これらは再現用の追加設定です。
+
 ## 対象外
 
-DFlash2、N-gram 投機（suffix/lookup）、近似ルーティング（`ROUTE_TAIL_SKIP`、`STRATA_DECODE_ROUTE_*`）、KV の低精度化、OC・電力上限の変更は取り入れません。チャンクの分け方が変わるため、生成結果のビット一致は保証しません。
+DFlash2、N-gram 投機（suffix/lookup）、近似ルーティング（`ROUTE_TAIL_SKIP`、`STRATA_DECODE_ROUTE_*`）、KV の低精度化は取り入れません。GPU の OC は安定性、電力上限の引き上げは発熱と HP の電力目安を理由に見送り、165 W を維持します。チャンクの分け方が変わるため、生成結果のビット一致は保証しません。
+
+T4 の AVX2 CPU プール改善は見送りました。未指定時の decode は幾何平均 +0.70% でしたが、同じ閾値を選ぶ明示指定 `STRATA_IQ_MT_MIN=2` では 2 GPU・32K が -0.65% で、悪化の原因は切り分けられていません。
