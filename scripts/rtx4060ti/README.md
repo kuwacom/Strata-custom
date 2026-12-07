@@ -43,6 +43,8 @@ Docker の起動処理が `strata launch` を呼び出します。接続先は `
 - **QSAB:** FP16 スコアの選択境界だけを高精度で再計算します。統合測定の 512K prefill では、QSAB 無効比で 1 GPU が +15.7%、2 GPU は routed stream 併用で `safe` が +12.5%、`fast` が +11.2% でした。2 GPU の 4K〜128K は両モードで -1.03〜+0.02% の範囲でした（`~/work/results/integrated/qsab.md`）。
 
 - **HC up の事前集約:** QSAB の `safe`（`1gpu-qsab`、`2gpu`、`2gpu-qsab`）で `STRATA_HC_Q8_MID=1` を設定します。対象の単一トークン CUDA 経路で、既存の作業域を使って HC up の前処理を一度だけ計算します。1/2 GPU・4K〜512K の単独比較では decode の幾何平均が +0.47% でした。
+- **Expert バッチ:** 同じ QSAB の `safe` で `STRATA_PF_BATCH=64` を使います。単独比較の prefill は全 8 点で +0.04〜+0.52%（幾何平均 +0.27%）。追加の 1 GPU・512K 測定では RAM 増加は再現しませんでした。
+- **組み合わせの結果:** 595.112.07・165 W の RTX 4060 Ti で 1/2 GPU・32K/128K/512K を各 3 回比較。幾何平均は decode +0.196%、prefill +0.289%、全 12 点 +0.242% でした。1 GPU・128K の decode は -0.58% で 3 回の範囲が重なりました。生成 ID は全 18 ペアで一致し、VRAM と RAM に再現性のある増加はありませんでした。
 - **再測定の設定:** 温度 0、`drafting=off`、`STRATA_IQ_MT_MIN=1`、`prompt-cache=0 adapt-swaps=0 pcie-frac=0 expert-cache=3100`、2 GPU は `peer-adapt-swaps=0`。プリセットのチャンクや QSAB 設定は A/B で固定します。これらは再現用の追加設定です。
 
 ## 対象外

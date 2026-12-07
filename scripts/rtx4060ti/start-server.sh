@@ -19,7 +19,7 @@ preset_dir=$(cd -- "$(dirname -- "$0")" && pwd)
 source "$preset_dir/preset-$preset.env"
 
 case "$mode:$preset" in
-    safe:1gpu-qsab|safe:2gpu|safe:2gpu-qsab) mode_settings+=' STRATA_HC_Q8_MID=1' ;;
+    safe:1gpu-qsab|safe:2gpu|safe:2gpu-qsab) mode_settings+=' STRATA_HC_Q8_MID=1 STRATA_PF_BATCH=64' ;;
 esac
 
 model_dir=$(realpath -e -- "${STRATA_MODELS_DIR:?モデル格納先を指定してください}/$model_subdir")
