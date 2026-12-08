@@ -3363,6 +3363,7 @@ struct DevInfo {
     bool kqd = false;   // with kq: the Q5_K / Q6_K down kernels are set up too (kKqDownGeo only: Qwen4's UD-Q4_K_XL, STRATA_PF_FUSED_KQD)
     int occ_kqd5 = 1, occ_kqd6 = 1;   // their blocks per multiprocessor (the Q5_K and the Q6_K down's own)
     int occ_iq_down = 0;  // minimum occupancy of both tile sizes across the signed IQ downs
+    bool single_sm86 = false;
     bool kqd4 = false;  // the Q4_K down kernel is set up too (UD-IQ4_XS: an IQ4_XS gate/up with a Q4_K down; kKqDownGeo, STRATA_PF_FUSED_KQD)
     int occ_kqd4 = 1;
     bool q8d = false;   // sm_80+ with STRATA_PF_FUSED_Q8D=1: the same Q8_0 down kernels behind an i-quant gate/up (opt-in, phase 4; their occupancy is occ_kq8)
@@ -3677,6 +3678,9 @@ const DevInfo& dev_info() {
     // 8.9 (RTX 4090) and 8.6 (RTX 3090), measured; else off (8.0 / A100: not measured); 1 on any sm_80+ card that sets up the K-quant kernels, 0 off.
     bool kqd_on = false;
     if constexpr (kKqDownGeo) {
+        int visible_devices = 0;
+        d.single_sm86 = major == 8 && minor == 6 &&
+                        cudaGetDeviceCount(&visible_devices) == cudaSuccess && visible_devices == 1;
         const char* kqd_v = std::getenv("STRATA_PF_FUSED_KQD");
         kqd_on = kqd_v == nullptr || kqd_v[0] == '\0' ? (kKqDownDefault || d.s120 || (major == 8 && (minor == 6 || minor == 9))) : kqd_v[0] != '0';
     }
@@ -4268,6 +4272,12 @@ bool native_supported(int gu_type, int d_type) {
             const DevInfo& d = dev_info();
             return d.ok && d.kq && d.kqd4 && !d.t75 && d.occ_nt <= 0 && !d.ws;
         }
+        if (gu_type == T_IQ4_XS && d_type == T_Q5_K) {
+            // UD-Q4_K_M の IQ4_XS は同じ 32 値ごとの和を持つため Q5_K down にも渡せる
+            // レイヤー分割では長文の logprob 差が品質ゲートの閾値を超えたため、単一の sm_86 に限る
+            const DevInfo& d = dev_info();
+            return d.single_sm86 && d.ok && d.kqd && !d.t75 && d.occ_nt <= 0 && !d.ws;
+        }
     }
     if (gu_type == T_Q4_K || gu_type == T_Q5_K || d_type == T_Q5_1 || d_type == T_Q8_0) {
         const DevInfo& d = dev_info();
@@ -4490,7 +4500,11 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
 #endif
 #if !defined(__HIPCC__)
     // (d_covered_on says nothing for a K-quant down by itself: behind an i-quant gate/up it has no code sums to read, native_supported only takes it behind Q4_K / Q5_K)
-    const bool kqd_pair = kKqDownGeo && d.kqd && ((g.gu_type == T_Q4_K || g.gu_type == T_Q5_K) && (g.d_type == T_Q5_K || g.d_type == T_Q6_K) || (g.gu_type == T_Q6_K && g.d_type == T_Q6_K && d.q6k) || (g.gu_type == T_IQ4_XS && g.d_type == T_Q4_K && d.kqd4));
+    const bool iq4xs_kqd = g.gu_type == T_IQ4_XS &&
+        ((g.d_type == T_Q5_K && d.single_sm86) || (g.d_type == T_Q4_K && d.kqd4));
+    const bool kqd_pair = kKqDownGeo && d.kqd &&
+        (((g.gu_type == T_Q4_K || g.gu_type == T_Q5_K) && (g.d_type == T_Q5_K || g.d_type == T_Q6_K)) ||
+         (g.gu_type == T_Q6_K && g.d_type == T_Q6_K && d.q6k) || iq4xs_kqd);
 #else
     constexpr bool kqd_pair = false;
 #endif
@@ -4815,6 +4829,9 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
     } else if (kKqDownGeo && g.d_type == T_Q4_K) {   // UD-IQ4_XS: an IQ4_XS gate/up (whose epilogue wrote the code sums) with a Q4_K down (kqd_pair checked d.kqd4 above)
         const unsigned g4 = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww)), (int64_t) d.sms * d.occ_kqd4);
         launch<T_Q4_K, false>(ww, g4, b, g, tb, ha, src, nullptr, dm, s);
+    } else if (kKqDownGeo && g.gu_type == T_IQ4_XS && g.d_type == T_Q5_K) {
+        const unsigned g5 = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww)), (int64_t) d.sms * d.occ_kqd5);
+        launch<T_Q5_K, false>(ww, g5, b, g, tb, ha, src, nullptr, dm, s);
     } else if (kKqDownGeo && g.d_type == T_Q6_K) {   // a Q6_K gate/up (UD-Q6_K_XL) with a Q6_K down (kqd_pair checked d.kqd above): the K-quant set's Q6_K down instance and occupancy
         const unsigned g6 = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww)), (int64_t) d.sms * d.occ_kqd6);
         launch<T_Q6_K, false>(ww, g6, b, g, tb, ha, src, nullptr, dm, s);
