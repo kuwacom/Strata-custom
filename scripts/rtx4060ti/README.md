@@ -21,11 +21,22 @@ flock --close /tmp/strata-gpu.lock scripts/rtx4060ti/start-server.sh \
     1gpu-qsab 32768 qwen38-ud-iq4-xs-v31
 ```
 
-引数はプリセット、コンテキスト長、`STRATA_MODELS_DIR` 直下の全 GGUF シャードが入ったディレクトリ名、任意の起動モードです。QSAB を使うには 1 GPU では `1gpu-qsab`、2 GPU では `2gpu` を選びます。`1gpu` と `2gpu-no-qsab` は QSAB 無効です。
+引数はプリセット、コンテキスト長、`STRATA_MODELS_DIR` 直下の全 GGUF シャードが入ったディレクトリ名、任意の起動モード、任意の SSD 保存先です。QSAB を使うには 1 GPU では `1gpu-qsab`、2 GPU では `2gpu` を選びます。`1gpu` と `2gpu-no-qsab` は QSAB 無効です。
 
 起動モードの既定は MTP なしの `safe` です。decode 速度を優先する場合は第 4 引数に `fast` を指定すると、MTP が有効になります（`spec=4`、`spec-min-p=0.5`）。2 GPU の同日測定では、`fast` の prefill は `safe` より約 4〜9% 遅くなりました（32K で -9.1%）。MTP を有効にすると、MTP なしの出力とはビット一致しません。
 
 Docker の起動処理が `strata launch` を呼び出します。接続先は `127.0.0.1:8080`、変更する場合は `STRATA_PORT` を指定します。停止は Ctrl+C または `docker stop strata-rtx4060ti-1gpu-qsab`（末尾はプリセット名）です。
+
+### 会話キャッシュの SSD 保存
+
+SSD 層は既定で無効です。`1gpu` または `1gpu-qsab` で、第 5 引数か `STRATA_SPILL_DIR` に既存の書き込み可能な SSD ディレクトリを指定すると有効になります。両方を指定した場合は第 5 引数が優先されます。
+
+```bash
+flock --close /tmp/strata-gpu.lock scripts/rtx4060ti/start-server.sh \
+    1gpu-qsab 131072 qwen38-ud-iq4-xs-v31 safe /mnt/sdb/kv-spill
+```
+
+保存上限は既定で `80000` MiB です。変更するには `STRATA_SPILL_MIB` を指定します（`0` は無効）。会話は RAM キャッシュから追い出されるときに保存対象になり、同じモデル・設定で再起動した後も再利用できます。永続保存では、同じ保存先にある別モデルのキャッシュが起動時に削除されるため、モデルごとに保存先を分けてください。2 GPU プリセットは層を分割するため、SSD 層は動作しません。
 
 ## 設定と測定結果
 
