@@ -1,0 +1,4 @@
+1	524288	auto32k	kv-resident=32768
+1	1048576	stream20k	kv-resident=20480
+2	524288	stream20k	kv-resident=20480
+2	1048576	stream8k	kv-resident=8192
