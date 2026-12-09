@@ -23,9 +23,23 @@ flock --close /tmp/strata-gpu.lock scripts/rtx4060ti/start-server.sh \
 
 引数はプリセット、コンテキスト長、`STRATA_MODELS_DIR` 直下の全 GGUF シャードが入ったディレクトリ名、任意の起動モード、任意の SSD 保存先です。QSAB を使うには 1 GPU では `1gpu-qsab`、2 GPU では `2gpu` を選びます。`1gpu` と `2gpu-no-qsab` は QSAB 無効です。
 
-起動モードの既定は MTP なしの `safe` です。decode 速度を優先する場合は第 4 引数に `fast` を指定すると、MTP が有効になります（`spec=4`、`spec-min-p=0.5`）。2 GPU の同日測定では、`fast` の prefill は `safe` より約 4〜9% 遅くなりました（32K で -9.1%）。MTP を有効にすると、MTP なしの出力とはビット一致しません。
+起動モードの既定は drafter と tail skip を無効にする `safe` です。decode 速度を優先する場合は第 4 引数に `fast` を指定します。1 GPU の `1gpu` / `1gpu-qsab` は DFlash2、2 GPU は MTP（`spec=4`、`spec-min-p=0.5`）を使います。
+
+1 GPU の `fast` / `turbo` を使うには、`$STRATA_DATA_DIR/Strata-data/dflash2/` に `qwen3.8-flash-next-dflash2.q4_0-selq4.pack` を用意してください。コンテナにはこのディレクトリを読み取り専用でマウントし、既存の GGUF シャードから launcher が `--native` を設定します。DFlash2 の起動設定は旧プリセットの pipeline 設定を引き継がないよう、末尾に `-dflash2` が付く別の名前で保存します。
 
 Docker の起動処理が `strata launch` を呼び出します。接続先は `127.0.0.1:8080`、変更する場合は `STRATA_PORT` を指定します。停止は Ctrl+C または `docker stop strata-rtx4060ti-1gpu-qsab`（末尾はプリセット名）です。
+
+### 投機デコードの速度
+
+最良設定どうしの decode 比較では、1 GPU の DFlash2 は MTP より 4K で +4.3%、128K で +3.8% でした。2 GPU では DFlash2 が MTP より 4K で -9.8%、128K で -8.1% だったため、MTP を維持します。DFlash2 は `draft-conf=0.5`、4K では `spec=6`、128K では `spec=4` を使います。32K と 512K の最良設定は未測定なので、4K 以外は 128K と同じ `spec=4` を使います。
+
+速度比較の DFlash2 と MTP はともに品質ゲートで不合格でしたが、短問で大きな劣化は確認されなかったため、`fast` は速度を基準に選びました。2 GPU の同日測定では、MTP を使う `fast` の prefill は `safe` より約 4〜9% 遅くなりました（32K で -9.1%）。投機デコードを有効にすると、`safe` の出力とはビット一致しません。
+
+### Tail skip の切り替え
+
+`turbo` は `fast` に `STRATA_ROUTE_TAIL_SKIP=7` を追加します。tail skip 単独の測定では、無効時に比べて decode が 1 GPU の DFlash2 で +22.6%、1 GPU の MTP で +12.8%、2 GPU の MTP で +4.5% でした（幾何平均）。1 GPU の MTP は比較用の設定です。tail skip を最良設定に組み合わせた場合の速度と品質は未測定です。
+
+品質ゲートは 3 構成すべてで不合格でした。短問の差は小さい一方、日本語・指示追従の全語彙 KL がノイズ対照の 2.1〜4.0 倍だったため、tail skip は既定で無効です。[公式資料](../../docs/DETAILS.md#route-tail-skip-strata_route_tail_skip-off-by-default-since-0217) の RTX 5090 での別測定では、正確なルーティングとの top-1 一致は約 97% でした。測定の詳細は `~/work/results/s2-dflash2/tuned.md`、`s2-dflash2.md`、`quality-impact.md` を参照してください。
 
 ### 会話キャッシュの SSD 保存
 
@@ -60,6 +74,6 @@ flock --close /tmp/strata-gpu.lock scripts/rtx4060ti/start-server.sh \
 
 ## 対象外
 
-DFlash2、N-gram 投機（suffix/lookup）、近似ルーティング（`ROUTE_TAIL_SKIP`、`STRATA_DECODE_ROUTE_*`）、KV の低精度化は取り入れません。GPU の OC は安定性、電力上限の引き上げは発熱と HP の電力目安を理由に見送り、165 W を維持します。チャンクの分け方が変わるため、生成結果のビット一致は保証しません。
+N-gram 投機（suffix/lookup）、`STRATA_DECODE_ROUTE_*` による近似ルーティング、KV の低精度化は取り入れません。GPU の OC は安定性、電力上限の引き上げは発熱と HP の電力目安を理由に見送り、165 W を維持します。チャンクの分け方が変わるため、生成結果のビット一致は保証しません。
 
 T4 の AVX2 CPU プール改善は見送りました。未指定時の decode は幾何平均 +0.70% でしたが、同じ閾値を選ぶ明示指定 `STRATA_IQ_MT_MIN=2` では 2 GPU・32K が -0.65% で、悪化の原因は切り分けられていません。
