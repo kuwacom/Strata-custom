@@ -77,5 +77,25 @@ from -0.52% to +0.51%. A higher core pair (+240 / +180 MHz) passed concurrent
 synthetic load but failed the Strata soak after 837 seconds (Xid 13/43/31).
 No offsets were kept; both cards were restored to 0/0 and 165 W.
 Sources: `~/work/results/gpu-oc/{gpu-oc.md,soak-table.md,measured-table.md}`;
-engine baseline `8db8753d5`. Power-limit trials are tracked separately in
-[Work in progress](status.md).
+engine baseline `8db8753d5`.
+
+## Follow-up rejections
+
+| Trial | Result and decision | Source under `~/work/results/` |
+| --- | --- | --- |
+| T4 on current QSAB settings | Decode geometric mean +0.70% with no override. Explicit `STRATA_IQ_MT_MIN=2` gave -0.65% at 2 GPUs / 32K, with overlapping ranges. The cause is unconfirmed; excluded from adoption | `small-gains/integration-595-112-07/decision.md` |
+| Higher power limits | 180/175 W yielded +0.18% geometrically over 1/2 GPUs at 32K/128K (two trials per arm). The combined 355 W setting exceeds HP's 335 W guidance; the speed criterion was not met and no soak followed. Keep 165 W per GPU | `gpu-pl/measured-table.md` |
+| KV format changes | At 2 GPUs / 512K, prefill vs int8 was -7.29% (`k8v4`), -20.48% (`fp16`) and -3.54% (`q4_0`). A separate packed FP16 scorer trial improved prefill but slowed decode and did not meet the combined speed/quality requirement. Keep int8 KV; this is separate from adopted boundary-corrected QSAB | `s2-lowprec/{e2e,decision}.md` |
+| Expert DMA bandwidth tuning | Measured pinned H2D reached 6.14-6.16 GB/s. An estimated +0.95% ceiling did not justify further changes to pinning, copy sizes or streams | `s2-prefill/table.md` |
+| Larger prefill ring | At 128K, 768 slots at the same chunk cap reduced prefill by 3.71% on 1 GPU with HC sharing and by 4.17% on 2 GPUs | `s2-prefill/table.md` |
+| 25 layers in the first stage | 2 GPU prefill at 128K fell 2.53%. Keep 24 layers per stage | `s2-prefill/table.md` |
+| Generic MTP window changes | The earlier tuning study found no general replacement. MTP `spec=5` fell 3.0% at 1 GPU / 4K with suffix lookup enabled. `pipeline-windows=2 spec=2` gained 6.8% at 2 GPUs / 4K, but identical settings did not reproduce the output. A lookup gain on a repetitive rewrite did not justify turning suffix/lookup on across presets | `s2-spec/s2-spec.md` |
+
+The later [small-change integration](adopted.md#small-changes-in-safe)
+keeps HC up and 64-expert batches together only in QSAB `safe`. It does
+not adopt HC down or undo the earlier trial results. Approximate decode
+routing (`STRATA_DECODE_ROUTE_*`) is outside the presets. Its report has
+no confirmed speed-and-quality pass (`s2-route/report.md`). Tencent DFly2
+was set aside in the project assessment because there were no usable Qwen
+weights and its KV sharing assumes MLA rather than this model's GQA; no
+host measurement is on record (`~/work/mgmt/{implemented,status}.md`).

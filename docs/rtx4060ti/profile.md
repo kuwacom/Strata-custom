@@ -43,3 +43,12 @@ Built-in stamps account for 98.8-99.5% of decode wall time. Nsight Systems
 reported possible missing events with its CUPTI version. Traced decode was
 6.9-21.2% slower; the timings were left uncorrected. Measure A/B throughput
 without profiling; use separate profiled runs to explain any change.
+
+## Routed transfer follow-up
+
+The later 2 GPU / 128K routed-stream trace (`886467e60`) skipped 7,630 of
+174,256 candidate copies across both stages. The summed host `d2h_sync`
+time includes earlier compute and overlaps across stages. It is not an
+estimate of how much wall time removing the synchronization would save.
+Source: `~/work/results/s2-prefill-followup/table.md`. See
+[Integrated prefill](adopted.md#integrated-prefill) for the throughput A/B.

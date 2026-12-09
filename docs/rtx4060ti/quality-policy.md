@@ -26,10 +26,12 @@ long tasks allow no candidate-only wrong or incomplete answers. All checks
 must pass. A small sample alone does not establish non-inferiority.
 
 Source: `~/work/results/quality-gate/RUNBOOK.md` (`perf/rtx4060ti-gate`,
-`6d2b65901`). The gate is defined; its validation is tracked in
-[Work in progress](status.md). Its generic runner excludes MTP; use the
-separate MTP evaluation in the [runbook](runbook.md). FP32 vocabulary dumps
-change the head path, so score free generation with dumping disabled.
+`6d2b65901`). The smoke test passed the chunk-only control and rejected
+the deliberately degraded `q4_0` KV candidate (see `calibration-smoke/noise-report.md`
+and `degraded-smoke/candidate-report.md` under the same result directory).
+The generic runner excludes MTP; drafter comparisons use a separate
+harness. FP32 vocabulary dumps change the head path, so score free
+generation with dumping disabled.
 
 ## Deterministic controls
 
@@ -66,3 +68,52 @@ For an exact-output control, use engine flags
 `--drafting off --suffix-draft 0 --lookup-max-t 0` and confirm A/A; disabling
 MTP alone leaves other drafting paths possible. Use the task-quality and
 teacher-forced results to decide whether the faster MTP path is acceptable.
+
+## Drafting quality
+
+Neither DFlash2 nor MTP passed the unchanged gate in the tuned comparison.
+Failures included small forced-ID logprob MAE increases or a top-1
+agreement drop beyond the tolerance. For example, the 1 GPU DFlash2
+`spec=4` 128K arm had KL 0.00213239 -> 0.00296193 and MAE 0.016710 ->
+0.018605 nat (chunk control -> candidate), with unchanged 97.73% top-1.
+The 1 GPU `spec=6` arm at 32K had lower KL and MAE than its noise control
+but top-1 agreement dropped from 100.00% to 98.84%. On 2 GPUs, MTP
+`spec=4` code MAE rose from 0.012913 to 0.013462 nat while top-1 agreement
+rose from 98.85% to 98.97%. These are examples; the gate uses all task groups.
+
+The separate short-task set found the following. Counts are correct answers;
+parentheses give incompletes where nonzero. DFlash2 rows use `draft-conf=0.5`;
+MTP uses `spec-min-p=0.5`. These samples do not establish non-inferiority.
+
+| GPUs | Drafter | Math | Code | Japanese / instruction following |
+| ---: | --- | ---: | ---: | ---: |
+| 1 | Off | 30/30 | 26/30 | 41/50 (1) |
+| 1 | DFlash2, spec 4 | 30/30 | 26/30 | 43/50 |
+| 1 | DFlash2, spec 6 | 30/30 | 25/30 | 42/50 |
+| 1 | MTP, spec 4 | 30/30 | 26/30 | 42/50 |
+| 1 | MTP, spec 3 | 30/30 | 26/30 | 41/50 (1) |
+| 2 | Off | 30/30 | 26/30 | 42/50 |
+| 2 | DFlash2, spec 4 | 30/30 | 27/30 | 41/50 (1) |
+| 2 | DFlash2, spec 6 | 30/30 | 26/30 | 42/50 |
+| 2 | MTP, spec 4 | 30/30 | 25/30 | 40/50 (1) |
+| 2 | MTP, spec 5 | 30/30 | 26/30 | 41/50 (1) |
+
+With tail skip 7, all three drafter/layout pairs failed. In the Japanese /
+instruction-following group, full-vocabulary KL rose to 3.33x noise on
+1 GPU DFlash2, 4.04x on 1 GPU MTP and 2.06x on 2 GPU MTP. The same groups'
+separate short-task scores changed from 42/50 to 41/50, 42/50 to 42/50 and
+40/50 to 43/50, respectively. Keep the short-task outcomes and the numerical
+gate verdict separate. Sources: `~/work/results/s2-dflash2/{quality-impact,tuned,s2-dflash2}.md`.
+
+## Prefill quality
+
+HC workspace sharing held IDs fixed in the fixed-chunk follow-up; the
+larger auto chunks can change rounding. For routed expert transfer, the
+first short prompts were below the streaming threshold and did not exercise
+that path. The prefixed follow-up exercised it in all 30 cases; answers
+and reasoning matched, with the same correct counts in all three groups.
+The candidates met the stage 2 acceptance checks. The separate stage 1
+prefill quality evaluation did not establish broad non-inferiority.
+Sources: `~/work/results/s2-prefill/table.md`,
+`~/work/results/s2-prefill-followup/table.md`, and
+`~/work/results/quality-mtp/quality-prefill.md`.

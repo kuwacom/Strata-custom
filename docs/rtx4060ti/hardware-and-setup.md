@@ -7,7 +7,7 @@
 | Memory | 121 GiB visible, eight DDR4-2400 DIMMs across four memory channels |
 | GPU0 | RTX 4060 Ti 16 GB (sm_89), 165 W default, `02:00.0` in slot 2 |
 | GPU1 | RTX 4060 Ti 16 GB (sm_89), 165 W default, `03:00.0` in slot 5 |
-| Driver | NVIDIA 595.99.02 open kernel modules |
+| Driver | NVIDIA open kernel modules: 595.99.02 for the original baseline, later updated to 595.112.07 |
 | Model storage | SATA SSD mounted at `/mnt/sdb` (Btrfs) |
 
 Sources: `~/work/results/baseline/baseline.md` and `RUNBOOK.md` (upstream
@@ -62,3 +62,12 @@ can make a rollback necessary. To disable it on this host, move
 `/etc/default/grub.d/gpu-unlock.cfg` out of the GRUB drop-in directory, run
 `sudo update-grub`, reboot, and check that `/proc/cmdline` has no
 `gpu_unlock.targets=`. Obtain approval before rebooting the benchmark host.
+
+## Driver update
+
+The driver update was checked on the 1 GPU, 32K HC control with QSAB off.
+Using the same image, settings and 26,624-token chunk cap, prefill rose
+from 1,630.10 to 1,632.08 tok/s (+0.12%; two runs per driver). The old
+QSAB `safe` run did not start, so the result only applies to the HC
+control. Keep each throughput comparison within one driver version.
+Source: `~/work/results/integrated/{same-day.md,driver-check.md}`.

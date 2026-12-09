@@ -7,6 +7,86 @@ directory for each repeat. The baseline runner and the group-based harnesses
 already acquire `/tmp/strata-gpu.lock`; avoid a second outer lock unless a
 command below calls for it. Do not run heavy builds during measurement.
 
+## Launch presets
+
+Run from a checkout of `custom/rtx4060ti` at `f3fcae528`. Build a local CUDA
+image from that checkout first; the release image lacks the custom fused
+transfer and QSAB changes. See [Build it yourself](../DOCKER.md#build-it-yourself).
+The source build shown here targets Ada and omits the other model engines.
+
+```bash
+export STRATA_IMAGE=strata:rtx4060ti-local
+docker build -t "$STRATA_IMAGE" --build-arg STRATA_COMMIT="$(git rev-parse HEAD)" \
+  --build-arg CUDA_ARCHITECTURES=89 --build-arg BUILD_VISION=0 \
+  --build-arg BUILD_HY4=0 --build-arg BUILD_INKLING=0 -f tools/docker/Dockerfile.src .
+: "${STRATA_MODELS_DIR:?Set the parent directory containing the model subdirectory}"
+export STRATA_MODELS_DIR
+export STRATA_DATA_DIR="$HOME/strata-rtx4060ti-data"
+export STRATA_API_KEY_FILE="$STRATA_DATA_DIR/api-key"
+mkdir -p "$STRATA_DATA_DIR"
+if [[ ! -e $STRATA_API_KEY_FILE ]]; then
+  (umask 077; openssl rand -hex 24 > "$STRATA_API_KEY_FILE")
+fi
+flock --close /tmp/strata-gpu.lock scripts/rtx4060ti/start-server.sh \
+  1gpu-qsab 32768 qwen38-ud-iq4-xs-v31
+```
+
+The command takes `PRESET CONTEXT MODEL_SUBDIR [MODE] [SPILL_DIR]`.
+`MODEL_SUBDIR` is a directory directly under `STRATA_MODELS_DIR` and must
+contain all GGUF shards. The service binds to `127.0.0.1:8080`
+by default (`STRATA_PORT` overrides it); stop the foreground command with
+Ctrl+C or stop its container. It uses one request slot and int8 KV.
+
+| Preset | Chunk cap | Routed stream | QSAB |
+| --- | --- | --- | --- |
+| `1gpu` | `auto:32768` | Off | Off |
+| `1gpu-qsab` | `auto:32768` | Off | On |
+| `2gpu`, `2gpu-qsab` | `auto:16384` | On | On |
+| `2gpu-no-qsab` | `auto:16384` | On | Off |
+
+- `safe` (default) disables drafting and tail skip. QSAB `safe` also
+  enables the HC up and 64-expert changes.
+- `fast` uses DFlash2 on 1 GPU and MTP on 2 GPUs. Install the pinned
+  drafter assets before launch. For DFlash2 place
+  `qwen3.8-flash-next-dflash2.q4_0-selq4.pack` in
+  `$STRATA_DATA_DIR/Strata-data/dflash2/`; the launcher binds it read-only.
+  Confirm the actual drafter in the engine log.
+- `turbo` adds tail skip to `fast`. See
+  [Drafting quality](quality-policy.md#drafting-quality) for the gate results.
+
+To enable automatic SSD spill, pass an existing writable directory as the
+fifth argument (takes precedence over `STRATA_SPILL_DIR`). The launcher
+uses persistent spill and defaults to `STRATA_SPILL_MIB=80000`; `0` disables
+it. Use a different directory per model: starting a different model in the
+same directory can delete its predecessor's spill files. Spill is inactive
+with the 2 GPU layer split. The preset option controls the conversation
+cache, not the manual slot SAVE/RESTORE path.
+
+```bash
+flock --close /tmp/strata-gpu.lock scripts/rtx4060ti/start-server.sh \
+  1gpu-qsab 131072 qwen38-ud-iq4-xs-v31 safe /mnt/sdb/kv-spill
+```
+
+## Reproduce integrated results
+
+Use `~/work/results/integrated/RUNBOOK.md` for the original grid and seven-point
+campaign scripts. Match its `1492fce93` image, driver per row, K1 settings and
+greedy fixtures. That campaign used MTP in both `fast` arms; the current 1 GPU
+DFlash2 preset cannot reproduce it. For the two small QSAB `safe` changes,
+use the deterministic A/B settings in the preset README and
+`~/work/results/small-gains/integration-595-112-07/decision.md`.
+
+For the SSD measurements, use the saved `~/work/results/kv-ssd/` harness
+and `d7182e69a` image. In that directory, `python3 -B run.py NEW_RUN_NAME`
+with an unused run name exercises the recorded manual SAVE/RESTORE and
+spill test under its own GPU lock. It expects the archived `start-server.sh`,
+`server.py`, presets and prompt helper, plus writable `/mnt/sdb/kv-slots`.
+For the separate preset spill measurement, see
+`~/work/results/kv-spill-preset/methods.md`: evict the conversation from
+RAM, wait for the SSD write, verify that file pages are nonresident, and
+confirm an SSD read in the engine log before counting a resend. Record
+startup and write time separately from client TTFT.
+
 ## Prepare the benchmark
 
 The measured baseline image was `strata:baseline-8db8753d-sm89` with ID
