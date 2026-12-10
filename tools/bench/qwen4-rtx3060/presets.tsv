@@ -3,11 +3,11 @@ GPU	ctx	arm	options
 1	32768	prefill8192	prefill=8192
 1	131072	prefill8192	prefill=8192
 1	262144	prefill8192-qsa-two-pass-pool	prefill=8192 STRATA_SELECT_TWO_PASS=1 STRATA_L3_PF=0
-1	524288	auto32k	kv-resident=32768
-1	1048576	stream20k	kv-resident=20480
+1	524288	auto32k-kv-prefetch	kv-resident=32768 STRATA_KV_PREFETCH=1
+1	1048576	stream20k-kv-prefetch	kv-resident=20480 STRATA_KV_PREFETCH=1
 2	4096	upstream	-
 2	32768	upstream	-
 2	131072	upstream	-
-2	262144	split20	layer_split=20
+2	262144	split20-qsa-two-pass	layer_split=20 STRATA_SELECT_TWO_PASS=1
 2	524288	upstream	-
-2	1048576	stream8k	kv-resident=8192
+2	1048576	stream8k-qsa-two-pass	kv-resident=8192 STRATA_SELECT_TWO_PASS=1
