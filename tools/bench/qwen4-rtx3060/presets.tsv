@@ -10,4 +10,4 @@ GPU	ctx	arm	options
 2	131072	upstream	-
 2	262144	split20-qsa-two-pass	layer_split=20 STRATA_SELECT_TWO_PASS=1
 2	524288	upstream	-
-2	1048576	stream8k-qsa-two-pass	kv-resident=8192 STRATA_SELECT_TWO_PASS=1
+2	1048576	stream8k-qsa-two-pass-kv-prefetch	kv-resident=8192 STRATA_SELECT_TWO_PASS=1 STRATA_KV_PREFETCH=1

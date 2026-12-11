@@ -1,4 +1,4 @@
 1	524288	auto32k-kv-prefetch-qsa-two-pass	kv-resident=32768 STRATA_KV_PREFETCH=1 STRATA_SELECT_TWO_PASS=1
 1	1048576	stream20k-kv-prefetch-qsa-two-pass	kv-resident=20480 STRATA_KV_PREFETCH=1 STRATA_SELECT_TWO_PASS=1
-2	524288	stream20k-qsa-two-pass	kv-resident=20480 STRATA_SELECT_TWO_PASS=1
-2	1048576	stream8k-qsa-two-pass	kv-resident=8192 STRATA_SELECT_TWO_PASS=1
+2	524288	stream20k-qsa-two-pass-kv-prefetch	kv-resident=20480 STRATA_SELECT_TWO_PASS=1 STRATA_KV_PREFETCH=1
+2	1048576	stream8k-qsa-two-pass-kv-prefetch	kv-resident=8192 STRATA_SELECT_TWO_PASS=1 STRATA_KV_PREFETCH=1
