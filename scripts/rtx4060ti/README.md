@@ -31,13 +31,22 @@ Docker の起動処理が `strata launch` を呼び出します。接続先は `
 
 ### 投機デコードの速度
 
-最良設定どうしの decode 比較では、1 GPU の DFlash2 は MTP より 4K で +4.3%、128K で +3.8% でした。2 GPU では DFlash2 が MTP より 4K で -9.8%、128K で -8.1% だったため、MTP を維持します。DFlash2 は `draft-conf=0.5`、4K では `spec=6`、128K では `spec=4` を使います。32K と 512K の最良設定は未測定なので、4K 以外は 128K と同じ `spec=4` を使います。
+最良設定どうしの decode 比較では、1 GPU の DFlash2 は MTP より 4K で +4.3%、128K で +3.8% でした。2 GPU では DFlash2 が MTP より 4K で -9.8%、128K で -8.1% だったため、MTP を維持します。1 GPU の `fast` は 4K で `spec=6` / `draft-conf=0.5`。下表の 32K・512K と 4K 以外は、128K と同じ `spec=4` / `draft-conf=0.5` を使います。
 
-速度比較の DFlash2 と MTP はともに品質ゲートで不合格でしたが、短問で大きな劣化は確認されなかったため、`fast` は速度を基準に選びました。2 GPU の同日測定では、MTP を使う `fast` の prefill は `safe` より約 4〜9% 遅くなりました（32K で -9.1%）。投機デコードを有効にすると、`safe` の出力とはビット一致しません。
+| ctx | DFlash2 `spec` / `draft-conf` | DFlash2 中央値［範囲］ (tok/s) | MTP 中央値［範囲］ (tok/s) | DFlash2 / MTP スコア比 |
+|---:|---|---:|---:|---:|
+| 32K | `6` / `0.65` | 49.34［49.18–49.49］ | 44.15［43.86–44.82］ | 1.120x |
+| 512K | `8` / `0.65` | 42.95［42.93–43.43］ | 41.22［40.98–41.51］ | 1.044x |
+
+32K・512K は code、math、日本語、要約を対象に、各 ctx で同日 3 回を比較しました。表の中央値と範囲は反復ごとの 4 内容の幾何平均、スコア比は内容別中央値の幾何平均どうしの比です。MTP は `spec=4`、`spec-min-p=0.5`。512K は同じ入力の KV prefix を反復で再利用した decode 測定です。
+512K の DFlash2 上位 2 設定は丸め前のスコア差が 0.01 tok/s 未満で、反復範囲は重なりました。
+更新後の `1gpu fast` は 32K・512K ともに DFlash2 の起動と短問への応答を確認しました。測定・短問の詳細は `~/work/results/s2-dflash2-tune/results.md` を参照してください。
+
+従来の 4K・128K 比較で DFlash2 と MTP はともに品質ゲートで不合格でした。今回の設定ではゲートの再測定は未実施です。32K の短問正答数は `spec=6` / `8` の DFlash2 が 98 / 99 問、MTP が 97 問（各 110 問）でした。2 GPU の同日測定では、MTP を使う `fast` の prefill は `safe` より約 4〜9% 遅くなりました（32K で -9.1%）。投機デコードを有効にすると、`safe` の出力とはビット一致しません。
 
 ### Tail skip の切り替え
 
-`turbo` は `fast` に `STRATA_ROUTE_TAIL_SKIP=7` を追加します。tail skip 単独の測定では、無効時に比べて decode が 1 GPU の DFlash2 で +22.6%、1 GPU の MTP で +12.8%、2 GPU の MTP で +4.5% でした（幾何平均）。1 GPU の MTP は比較用の設定です。tail skip を最良設定に組み合わせた場合の速度と品質は未測定です。
+`turbo` は `STRATA_ROUTE_TAIL_SKIP=7` を使います。1 GPU の DFlash2 は 4K で `spec=6`、それ以外で `spec=4`、`draft-conf=0.5` です。tail skip 単独の測定では、無効時に比べて decode が 1 GPU の DFlash2 で +22.6%、1 GPU の MTP で +12.8%、2 GPU の MTP で +4.5% でした（幾何平均）。1 GPU の MTP は比較用の設定です。tail skip を最良設定に組み合わせた場合の速度と品質は未測定です。
 
 品質ゲートは 3 構成すべてで不合格でした。短問の差は小さい一方、日本語・指示追従の全語彙 KL がノイズ対照の 2.1〜4.0 倍だったため、tail skip は既定で無効です。[公式資料](../../docs/DETAILS.md#route-tail-skip-strata_route_tail_skip-off-by-default-since-0217) の RTX 5090 での別測定では、正確なルーティングとの top-1 一致は約 97% でした。測定の詳細は `~/work/results/s2-dflash2/tuned.md`、`s2-dflash2.md`、`quality-impact.md` を参照してください。
 

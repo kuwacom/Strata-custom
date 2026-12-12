@@ -33,11 +33,19 @@ else
     # 旧プリセットに保存された pipeline-windows=0 でも launcher は DFlash2 を無効にする
     launch_preset+=-dflash2
     spec=4
-    if [[ ${context//[ _,]/} =~ ^(0*4096(\.0+)?|0*4(\.0+)?[kK])$ ]]; then
+    draft_conf=0.5
+    normalized_context=${context//[ _,]/}
+    if [[ $normalized_context =~ ^(0*4096(\.0+)?|0*4(\.0+)?[kK])$ ]]; then
         spec=6
+    elif [[ $mode == fast && $normalized_context =~ ^(0*32768(\.0+)?|0*32(\.0+)?[kK])$ ]]; then
+        spec=6
+        draft_conf=0.65
+    elif [[ $mode == fast && $normalized_context =~ ^(0*524288(\.0+)?|0*512(\.0+)?[kK]|0+\.50*[mM])$ ]]; then
+        spec=8
+        draft_conf=0.65
     fi
     dflash_pack=/data/Strata-data/dflash2/qwen3.8-flash-next-dflash2.q4_0-selq4.pack
-    mode_settings+=" spec=$spec draft-conf=0.5 draft-model=$dflash_pack"
+    mode_settings+=" spec=$spec draft-conf=$draft_conf draft-model=$dflash_pack"
 fi
 
 case "$mode:$preset" in
