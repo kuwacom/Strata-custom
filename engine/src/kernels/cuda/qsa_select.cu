@@ -15,6 +15,9 @@
 
 #include <cuda_runtime.h>
 
+#if !defined(__HIPCC__)
+#include <cub/block/block_radix_sort.cuh>
+#endif
 #include <algorithm>
 #include <atomic>
 #include <cfloat>
@@ -1895,13 +1898,82 @@ block_topk_wide_v2_kernel(const float* __restrict__ scores, const int32_t* __res
 
 constexpr int TS_MAXQ = 4096;
 __device__ int g_tk_fail[TS_MAXQ];   // block_topk_sample_kernel: 1 = the query is block_topk_wide_kernel<true>'s
-template <bool ONLY_FAILED = false>
+// 同点の予算と昇順出力を通常経路と候補経路で共通にする
+template <int Threads, bool Compact>
+__device__ __forceinline__ void emit_topk(const float* sc, const int* columns, int64_t nb, int64_t n_bid,
+                                          int64_t n_kv, int64_t width, uint32_t thr, int above, int32_t* out) {
+    __shared__ int s_gt[Threads / 32], s_eq[Threads / 32];
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int64_t per = (nb + Threads - 1) / Threads;       // rows of 32 blocks per warp
+    auto weight = [&](int64_t b) -> int { return b < n_bid ? R : (int) (n_kv - n_bid * R); };
+    const int eq_budget = (int) (width - above);      // cells equal to thr that fit, lowest index first
+    const int64_t w0 = (int64_t) warp * 32 * per;
+    int gt = 0, eq = 0;
+    for (int64_t i = w0 + lane; i < nb && i < w0 + 32 * per; i += 32) {
+        const int64_t b = Compact ? columns[i] : i;
+        const int w = weight(b);
+        if (w == 0) continue;
+        const uint32_t k = order_key(sc[b]);
+        if (k > thr) gt += w;
+        else if (k == thr) eq += w;
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        gt += __shfl_xor_sync(0xffffffffu, gt, o);
+        eq += __shfl_xor_sync(0xffffffffu, eq, o);
+    }
+    if (lane == 0) { s_gt[warp] = gt; s_eq[warp] = eq; }
+    __syncthreads();
+    if (t == 0) {                                     // per warp: the selected cells and the tied cells before it
+        int eb = 0, sb = 0;
+        for (int w2 = 0; w2 < Threads / 32; ++w2) {
+            const int g2 = s_gt[w2], e2 = s_eq[w2];
+            const int take = eq_budget - eb < 0 ? 0 : (eq_budget - eb > e2 ? e2 : eq_budget - eb);
+            s_gt[w2] = sb;
+            s_eq[w2] = eb;
+            sb += g2 + take;
+            eb += e2;
+        }
+    }
+    __syncthreads();
+    int run_sel = s_gt[warp], run_eq = s_eq[warp];
+    for (int64_t r0 = w0; r0 < nb && r0 < w0 + 32 * per; r0 += 32) {
+        const int64_t i = r0 + lane;
+        const int64_t b = Compact && i < nb ? columns[i] : i;
+        const int w = i < nb ? weight(b) : 0;
+        const uint32_t k = w ? order_key(sc[b]) : 0u;
+        const int my_gt = (w && k > thr) ? w : 0, my_eq = (w && k == thr) ? w : 0;
+        if (__ballot_sync(0xffffffffu, (my_gt | my_eq) != 0) == 0u) continue;   // a row without a selected block
+        int pe = my_eq;                               // tied cells up to and with this lane
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+            const int y = __shfl_up_sync(0xffffffffu, pe, o);
+            if (lane >= o) pe += y;
+        }
+        const int left = eq_budget - (run_eq + pe - my_eq);
+        const int take = left < 0 ? 0 : (left > my_eq ? my_eq : left);
+        const int my_sel = my_gt + take;
+        int ps = my_sel;
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+            const int y = __shfl_up_sync(0xffffffffu, ps, o);
+            if (lane >= o) ps += y;
+        }
+        int32_t* dst = out + run_sel + ps - my_sel;
+        for (int c = 0; c < my_sel; ++c) dst[c] = (int32_t) (b * R + c);
+        run_eq += __shfl_sync(0xffffffffu, pe, 31);
+        run_sel += __shfl_sync(0xffffffffu, ps, 31);
+    }
+}
+
+template <bool ONLY_FAILED = false, bool FALLBACK = false>
 __global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __restrict__ scores,
                                                                const int32_t* __restrict__ steps, int64_t max_blocks,
-                                                               int64_t cap, int32_t* __restrict__ ids) {
+                                                               int64_t cap, int32_t* __restrict__ ids,
+                                                               const int* tiles = nullptr) {
+    if (FALLBACK && !tiles[blockIdx.x / TC_QT]) return;
     if (ONLY_FAILED && !g_tk_fail[blockIdx.x]) return;
     __shared__ int hist[TK_T / 32][256];
-    __shared__ int s_gt[TK_T / 32], s_eq[TK_T / 32];
     __shared__ int s_digit, s_above;
     const int64_t qi = blockIdx.x;
     const int32_t* st = steps + qi * kStepCount;
@@ -1914,7 +1986,6 @@ __global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __re
     }
     const float* sc = scores + qi * max_blocks;
     const int64_t nb = n_bid + 1;
-    const int64_t per = (nb + TK_T - 1) / TK_T;       // rows of 32 blocks per warp
     auto weight = [&](int64_t b) -> int { return b < n_bid ? R : (int) (n_kv - n_bid * R); };
     uint32_t prefix = 0;
     int above = 0;
@@ -1950,62 +2021,7 @@ __global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __re
         __syncthreads();
     }
     const uint32_t thr = prefix;
-    const int eq_budget = (int) (width - above);      // cells equal to thr that fit, lowest index first
-    const int64_t w0 = (int64_t) warp * 32 * per;
-    int gt = 0, eq = 0;
-    for (int64_t b = w0 + lane; b < nb && b < w0 + 32 * per; b += 32) {
-        const int w = weight(b);
-        if (w == 0) continue;
-        const uint32_t k = order_key(sc[b]);
-        if (k > thr) gt += w;
-        else if (k == thr) eq += w;
-    }
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) {
-        gt += __shfl_xor_sync(0xffffffffu, gt, o);
-        eq += __shfl_xor_sync(0xffffffffu, eq, o);
-    }
-    if (lane == 0) { s_gt[warp] = gt; s_eq[warp] = eq; }
-    __syncthreads();
-    if (t == 0) {                                     // per warp: the selected cells and the tied cells before it
-        int eb = 0, sb = 0;
-        for (int w2 = 0; w2 < TK_T / 32; ++w2) {
-            const int g2 = s_gt[w2], e2 = s_eq[w2];
-            const int take = eq_budget - eb < 0 ? 0 : (eq_budget - eb > e2 ? e2 : eq_budget - eb);
-            s_gt[w2] = sb;
-            s_eq[w2] = eb;
-            sb += g2 + take;
-            eb += e2;
-        }
-    }
-    __syncthreads();
-    int run_sel = s_gt[warp], run_eq = s_eq[warp];
-    for (int64_t r0 = w0; r0 < nb && r0 < w0 + 32 * per; r0 += 32) {
-        const int64_t b = r0 + lane;
-        const int w = b < nb ? weight(b) : 0;
-        const uint32_t k = w ? order_key(sc[b]) : 0u;
-        const int my_gt = (w && k > thr) ? w : 0, my_eq = (w && k == thr) ? w : 0;
-        if (__ballot_sync(0xffffffffu, (my_gt | my_eq) != 0) == 0u) continue;   // a row without a selected block
-        int pe = my_eq;                               // tied cells up to and with this lane
-#pragma unroll
-        for (int o = 1; o < 32; o <<= 1) {
-            const int y = __shfl_up_sync(0xffffffffu, pe, o);
-            if (lane >= o) pe += y;
-        }
-        const int left = eq_budget - (run_eq + pe - my_eq);
-        const int take = left < 0 ? 0 : (left > my_eq ? my_eq : left);
-        const int my_sel = my_gt + take;
-        int ps = my_sel;
-#pragma unroll
-        for (int o = 1; o < 32; o <<= 1) {
-            const int y = __shfl_up_sync(0xffffffffu, ps, o);
-            if (lane >= o) ps += y;
-        }
-        int32_t* dst = out + run_sel + ps - my_sel;
-        for (int c = 0; c < my_sel; ++c) dst[c] = (int32_t) (b * R + c);
-        run_eq += __shfl_sync(0xffffffffu, pe, 31);
-        run_sel += __shfl_sync(0xffffffffu, ps, 31);
-    }
+    emit_topk<TK_T, false>(sc, nullptr, nb, n_bid, n_kv, width, thr, above, out);
 }
 
 
@@ -4689,7 +4705,8 @@ __global__ void __launch_bounds__(TPB_T) tp_band_kernel(const float* __restrict_
                                                         const int32_t* __restrict__ steps, int64_t max_blocks,
                                                         const float2* __restrict__ kn, float2* __restrict__ qc,
                                                         int* __restrict__ mode, int* __restrict__ cnt,
-                                                        int* __restrict__ ids, int* __restrict__ tiles) {
+                                                        int* __restrict__ ids, int* __restrict__ tiles,
+                                                        int* __restrict__ candidates) {
     extern __shared__ __align__(16) uint32_t tp_sm[];
     uint32_t* c_key = tp_sm;                                           // [kCandCap] S1 keys (first: the sample)
     int32_t* c_blk = reinterpret_cast<int32_t*>(tp_sm + tp::kCandCap);  // [kCandCap] their blocks
@@ -4809,6 +4826,8 @@ __global__ void __launch_bounds__(TPB_T) tp_band_kernel(const float* __restrict_
         const float T1 = tp_key_float(t1k), E = s_E;
         const float lo_b = fmaxf(__fsub_rd(T1, E), F), hi_b = __fadd_ru(T1, E);
         for (int i = t; i < n; i += TPB_T) {
+            // 再採点帯だけでは確定済みの上位が抜けるため、F を通った一覧を保存
+            if (candidates) candidates[qi * (tp::kCandCap + 1) + i + 1] = c_blk[i];
             const int64_t b = c_blk[i];
             if (b >= n_bid) continue;                 // the tail block holds today's score already
             float lo, hi, e;
@@ -4833,6 +4852,7 @@ __global__ void __launch_bounds__(TPB_T) tp_band_kernel(const float* __restrict_
             atomicAdd(&g_tp_stats[tp::kStFull], 1ull);
         } else {
             for (int r = 0; r < 8; ++r) cnt[qi * 8 + r] = s_cnt[r];
+            if (candidates) candidates[qi * (tp::kCandCap + 1)] = n;
             qc[qi] = make_float2(P, Q);
             mode[qi] = 1;
             atomicAdd(&g_tp_stats[tp::kStBand], (unsigned long long) tot);
@@ -5087,6 +5107,52 @@ __global__ void __launch_bounds__(256) tp_check_kernel(const float* __restrict__
     }
 }
 
+__global__ void __launch_bounds__(TPB_T) tp_topk_kernel(const float* scores, const int32_t* steps, int64_t max_blocks,
+                                                       int64_t cap, int32_t* ids, const int* tiles, const int* candidates) {
+    static_assert(tp::kCandCap % TPB_T == 0);
+    constexpr int items = tp::kCandCap / TPB_T;
+    using Sort = cub::BlockRadixSort<unsigned, TPB_T, items>;
+    __shared__ union Storage {
+        Sort::TempStorage temp;
+        struct { uint32_t key[tp::kCandCap]; int blk[tp::kCandCap]; } list;
+    } data;
+    __shared__ int hist[256], misc[2];
+    const int64_t qi = blockIdx.x;
+    if (tiles[qi / TC_QT]) return;
+    const int32_t* st = steps + qi * kStepCount;
+    const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid], width = st[kStepWidth];
+    int32_t* out = ids + qi * cap;
+    const int t = threadIdx.x;
+    if (n_kv <= width) {
+        for (int64_t j = t; j < n_kv; j += TPB_T) out[j] = (int32_t) j;
+        return;
+    }
+    const float* sc = scores + qi * max_blocks;
+    const int* src = candidates + qi * (tp::kCandCap + 1);
+    const int n = src[0];
+    unsigned col[items];
+#pragma unroll
+    for (int j = 0; j < items; ++j) {
+        const int i = j * TPB_T + t;
+        col[j] = i < n ? src[i + 1] : 0xffffffffu;
+    }
+    // 原子加算で乱れた列順を戻す。番兵を末尾に置くため最大列 + 1 のビット幅を使う
+    Sort(data.temp).SortBlockedToStriped(col, 0, 32 - __clz((unsigned) n_bid + 1));
+    __syncthreads();
+#pragma unroll
+    for (int j = 0; j < items; ++j) {
+        const int i = j * TPB_T + t;
+        if (i < n) {
+            data.list.blk[i] = col[j];
+            data.list.key[i] = order_key(sc[col[j]]);
+        }
+    }
+    __syncthreads();
+    const uint32_t thr = tp_select(data.list.key, data.list.blk, n, (int) width, false, n_bid,
+                                   (int) (n_kv - n_bid * R), hist, misc);
+    emit_topk<TPB_T, true>(sc, data.list.blk, n, n_bid, n_kv, width, thr, misc[1], out);
+}
+
 // The card runs qsa_block_scores_tc's tensor-core kernel (the reference of the two-pass scores), and the full kernel
 // takes its shared memory.  The same dispatch rule as qsa_block_scores_tc: sm_80+, STRATA_QSA_WARP not set.
 bool tp_device_ok() {
@@ -5150,7 +5216,8 @@ bool qsa_two_pass_keys(const float* pooled, int64_t n_blocks, int64_t nq_cap, in
 
 bool qsa_block_scores_two_pass(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps,
                                int64_t nq, int64_t nq_cap, int64_t max_blocks, const QsaShapes& s, float* scores,
-                               void* scratch, uint64_t scratch_bytes, void* stream, int64_t active_blocks) {
+                               void* scratch, uint64_t scratch_bytes, void* stream, int64_t active_blocks,
+                               int32_t* selected, int64_t cap) {
     if (nq <= 0) return true;
     if (!qsa_two_pass_on() || s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R ||
         nq > nq_cap || nq_cap > 4096 || !tp_device_ok())
@@ -5176,14 +5243,28 @@ bool qsa_block_scores_two_pass(const float* pooled, const float* dead, const flo
     tp_score1_kernel<<<dim3(qtiles, (unsigned) ((reach + per - 1) / per)), 128, 0, st>>>(pooled, q_idx, steps, nq,
                                                                                          max_blocks, reach, scores, tiles);
     block_scores_tail_kernel<<<(unsigned) nq, 32, 0, st>>>(dead, q_idx, steps, max_blocks, scores);
+    static const bool compact = [] {
+        const char* v = std::getenv("STRATA_TP_TOPK");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    // attention の空き末尾だけを借り、短いチャンクなどで足りなければ通常の top-k に戻す
+    const uint64_t need = L.total + nq * (two_pass::kCandCap + 1) * sizeof(int);
+    int* candidates = compact && selected && need <= scratch_bytes ? reinterpret_cast<int*>(base + L.total) : nullptr;
     tp_band_kernel<<<(unsigned) nq, TPB_T, (size_t) two_pass::kCandCap * 8, st>>>(scores, q_idx, steps, max_blocks, kn, qc,
-                                                                                 mode, cnt, ids, tiles);
+                                                                                 mode, cnt, ids, tiles, candidates);
     tp_rescore_kernel<<<(unsigned) nq, 128, 0, st>>>(pooled, q_idx, max_blocks, mode, cnt, ids, tiles, scores);
     const int64_t ranges = (reach + (int64_t) TC_NB * TC_ITER - 1) / ((int64_t) TC_NB * TC_ITER);
     const int bytes = (TC_QT * TC_QS + TC_NB * TC_KS) * (int) sizeof(float);
     tp_full_kernel<<<dim3((unsigned) (ranges < 32 ? ranges : 32), qtiles), 128, bytes, st>>>(pooled, q_idx, steps, nq,
                                                                                              max_blocks, reach, tiles,
                                                                                              scores);
+    if (candidates) {
+        tp_topk_kernel<<<(unsigned) nq, TPB_T, 0, st>>>(scores, steps, max_blocks, cap, selected, tiles, candidates);
+        // 16 行タイル単位で再採点した場合、候補が欠けている可能性がある
+        block_topk_wide_kernel<false, true><<<(unsigned) nq, TK_T, 0, st>>>(scores, steps, max_blocks, cap, selected, tiles);
+    } else if (selected) {
+        qsa_block_topk(scores, steps, nq, max_blocks, cap, s, selected, stream, active_blocks);
+    }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { std::fprintf(stderr, "qsa two-pass scores: %s\n", cudaGetErrorString(e)); std::exit(1); }
     return true;
@@ -5232,7 +5313,7 @@ int64_t qsa_two_pass_min_blocks() { return two_pass::kMinBlocksDefault; }
 uint64_t qsa_two_pass_scratch_bytes(int64_t nq_cap, int64_t max_blocks) { return two_pass::layout(nq_cap, max_blocks).total; }
 bool qsa_two_pass_keys(const float*, int64_t, int64_t, int64_t, void*, uint64_t, void*) { return false; }
 bool qsa_block_scores_two_pass(const float*, const float*, const float*, const int32_t*, int64_t, int64_t, int64_t,
-                               const QsaShapes&, float*, void*, uint64_t, void*, int64_t) { return false; }
+                               const QsaShapes&, float*, void*, uint64_t, void*, int64_t, int32_t*, int64_t) { return false; }
 void qsa_two_pass_check(const float*, const int32_t*, const float*, const int32_t*, const int32_t*, int64_t, int64_t,
                         int64_t, int64_t, void*, void*) {}
 bool qsa_two_pass_stats(unsigned long long*, bool, void*) { return false; }

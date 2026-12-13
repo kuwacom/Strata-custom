@@ -127,9 +127,11 @@ uint64_t qsa_two_pass_scratch_bytes(int64_t nq_cap, int64_t max_blocks);
 /// Once per layer and chunk, after the indexer appends and before the calls: the norms of the pooled keys [0, n_blocks).
 bool qsa_two_pass_keys(const float* pooled, int64_t n_blocks, int64_t nq_cap, int64_t max_blocks, void* scratch,
                        uint64_t scratch_bytes, void* stream);
+/// selected があれば [nq, cap] の選択 ID も返す。STRATA_TP_TOPK=1 では境界抽出時の候補を使う
 bool qsa_block_scores_two_pass(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps,
                                int64_t nq, int64_t nq_cap, int64_t max_blocks, const QsaShapes& s, float* scores,
-                               void* scratch, uint64_t scratch_bytes, void* stream, int64_t active_blocks);
+                               void* scratch, uint64_t scratch_bytes, void* stream, int64_t active_blocks,
+                               int32_t* selected = nullptr, int64_t cap = 0);
 /// STRATA_SELECT_TWO_PASS_CHECK: right after a two-pass call and its qsa_block_topk, against today's row and ids for
 /// the same queries (ref_scores from qsa_block_scores_tc, ref_ids from qsa_block_topk on them): counts the queries
 /// whose ids differ, the scored-again blocks whose score is not today's bit for bit, and the kept blocks whose
