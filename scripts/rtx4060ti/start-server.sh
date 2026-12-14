@@ -49,6 +49,7 @@ else
 fi
 
 case "$mode:$preset" in
+    fast:2gpu|fast:2gpu-qsab) mode_settings+=' STRATA_SPLIT_MTP_BATCH=1' ;;
     safe:1gpu-qsab|safe:2gpu|safe:2gpu-qsab) mode_settings+=' STRATA_HC_Q8_MID=1 STRATA_PF_BATCH=64' ;;
 esac
 

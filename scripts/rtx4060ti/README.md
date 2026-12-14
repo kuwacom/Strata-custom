@@ -25,6 +25,8 @@ flock --close /tmp/strata-gpu.lock scripts/rtx4060ti/start-server.sh \
 
 起動モードの既定は drafter と tail skip を無効にする `safe` です。decode 速度を優先する場合は第 4 引数に `fast` を指定します。1 GPU の `1gpu` / `1gpu-qsab` は DFlash2、2 GPU は MTP（`spec=4`、`spec-min-p=0.5`）を使います。
 
+`2gpu` / `2gpu-qsab` の `fast` は MTP の K/V を一括処理します（`STRATA_SPLIT_MTP_BATCH=1`）。従来の `fast` 比で prefill の中央値は 4K で +1.76%、32K で +7.05% でした。
+
 1 GPU の `fast` / `turbo` を使うには、`$STRATA_DATA_DIR/Strata-data/dflash2/` に `qwen3.8-flash-next-dflash2.q4_0-selq4.pack` を用意してください。コンテナにはこのディレクトリを読み取り専用でマウントし、既存の GGUF シャードから launcher が `--native` を設定します。DFlash2 の起動設定は旧プリセットの pipeline 設定を引き継がないよう、末尾に `-dflash2` が付く別の名前で保存します。
 
 Docker の起動処理が `strata launch` を呼び出します。接続先は `127.0.0.1:8080`、変更する場合は `STRATA_PORT` を指定します。停止は Ctrl+C または `docker stop strata-rtx4060ti-1gpu-qsab`（末尾はプリセット名）です。
