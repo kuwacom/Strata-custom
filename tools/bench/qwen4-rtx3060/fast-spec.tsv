@@ -1,0 +1,7 @@
+gpu	temperature	spec	min-p	draft-sampling
+1	0.6	4	0.7	greedy
+1	0.8	5	0.7	coupled
+1	1.0	5	0.7	coupled
+2	0.6	4	0.5	greedy
+2	0.8	4	0.5	greedy
+2	1.0	4	0.5	greedy
