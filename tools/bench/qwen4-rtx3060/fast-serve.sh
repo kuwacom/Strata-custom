@@ -12,10 +12,14 @@ case $ctx in
     256k|256K) ctx=262144 ;; 512k|512K) ctx=524288 ;; 1m|1M) ctx=1048576 ;;
 esac
 mode=${FAST_MODE:-serve}
-image=${FAST_IMAGE:-strata:qwen4-pf2-sm86}
+image=${FAST_IMAGE:-strata:qwen4-main3-sm86}
 models="$HOME/models/qwen4-35b-a3b-iq4xs"
 draft="$HOME/models/qwen4-35b-a3b"
-results=${FAST_RESULTS:-$HOME/work/results/qwen4-loop14}
+if [[ $mode == serve ]]; then
+    results=${FAST_RESULTS:-$HOME/work/results/qwen4-loop16}
+else
+    results=${FAST_RESULTS:-$HOME/work/results/qwen4-loop14}
+fi
 if [[ $mode == bench && ${FAST_SUITE:-} == screen && $gpu == 2 && -e $results/prioritize-1gpu ]]; then
     printf '1GPU の温度掃引を優先し、2GPU の候補を後段へ移す\n'
     exit 76

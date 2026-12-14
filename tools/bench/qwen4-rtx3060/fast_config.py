@@ -87,7 +87,7 @@ def main():
         args.update({'conversation-spill-dir': '/cell/spill', 'conversation-spill-mib': 4096})
 
     env = {'STRATA_SELECT_TWO_PASS': preset['two_pass'], 'STRATA_KV_PREFETCH': preset['kv_prefetch'],
-           'STRATA_SPEC_COUPLED': '0', 'STRATA_SPEC_GUMBEL': '0', 'STRATA_SPEC_PROB': '0',
+           'STRATA_TP_TOPK': preset['tp_topk'], 'STRATA_SPEC_COUPLED': '0', 'STRATA_SPEC_GUMBEL': '0', 'STRATA_SPEC_PROB': '0',
            'STRATA_SPEC_MIN_TEMP': '0', 'STRATA_SPEC_DEPTH': '1'}
     if opt.gpu == 1 and opt.ctx == 262144:
         env['STRATA_L3_PF'] = '0'

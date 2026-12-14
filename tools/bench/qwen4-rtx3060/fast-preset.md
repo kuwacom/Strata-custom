@@ -1,8 +1,8 @@
 # Qwen4 fast プリセット
 
-`r02gpu02` の Qwen4-35B-A3B UD-IQ4_XS、公式 `mtp-rt` と同梱 `draft_vocab.bin`、int8 KV、単一スロット、`strata:qwen4-pf2-sm86`（エンジン基点 `05d7b3c32`）。API 既定は温度 0.8 / `top_p=0.95` / thinking on。`--spec` は verify 窓幅の上限で、MTP の追加草案は最大 `K-1`。
+`r02gpu02` の Qwen4-35B-A3B UD-IQ4_XS、公式 `mtp-rt` と同梱 `draft_vocab.bin`、int8 KV、単一スロット、`strata:qwen4-main3-sm86`（エンジン基点 `7a9d153f4`）。API 既定は温度 0.8 / `top_p=0.95` / thinking on。`--spec` は verify 窓幅の上限で、MTP の追加草案は最大 `K-1`。
 
-`fast-presets.tsv` は 4K / 32K / 128K / 256K / 512K / 1M と GPU 数ごとの固定設定。pf2 の既存プリセットと loop12 の観測より小さい expert 枠を選び、起動時の VRAM 差を吸収する余裕を設けた。24 セルすべてを再起動 5 回で確認した。KV `0` は全セルを VRAM に置く。
+`fast-presets.tsv` は 4K / 32K / 128K / 256K / 512K / 1M と GPU 数ごとの固定設定。loop14 の固定 expert 枠を基本とし、loop12 に従って 1GPU 256K は 2234 枠、1GPU 4K は VRAM 予約を 510 MiB とし、2GPU 1M は 22/18 分割を維持する。256K 以上の二段階 QSA では確定 top-k の候補を再利用し、2GPU RAM プリセットの 512K / 1M では KV を先読みする。KV `0` は全セルを VRAM に置く。
 
 1GPU は PCI `02:00.0`、2GPU は `02:00.0` -> `03:00.0`。2GPU の `--expert-cache` は CUDA0 にしか効かないので、既存の順位を維持して各段の候補数を切った STRP v1 ファイルを生成する。予定枠が確保されなかった計測セルは除外する。`--pcie-frac` は両段共通で明示し、自動プローブによる変更を止める。prefill、KV 常駐枠、層分割、VRAM 余裕は表の値を使う。
 
@@ -11,7 +11,7 @@
 FAST_PORT=8081 ~/work/bin/strata-qwen4-fast-2gpu 256k
 ```
 
-GPU ロック取得後、ホストの `127.0.0.1` に OpenAI 互換 API を公開する。起動結果は `~/work/results/qwen4-loop14/serve.*`。設定のみの出力は `FAST_MODE=config FAST_STATE=<出力ディレクトリ>`。`--temperature 0|0.6|0.8|1.0` は API の既定温度と `fast-spec.tsv` の起動設定を選ぶ。リクエストで API 温度を上書きしても K・min-p・draft 方式は起動時の値を使う。温度 0 は両 GPU 数で K=4 / min-p 0.5 / greedy。`--spec`、`--spec-min-p`、`--draft-sampling` で明示的に上書きできる。二段語彙は採用しない。
+GPU ロック取得後、ホストの `127.0.0.1` に OpenAI 互換 API を公開する。起動結果は `~/work/results/qwen4-loop16/serve.*`。設定のみの出力は `FAST_MODE=config FAST_STATE=<出力ディレクトリ>`。`--temperature 0|0.6|0.8|1.0` は API の既定温度と `fast-spec.tsv` の起動設定を選ぶ。リクエストで API 温度を上書きしても K・min-p・draft 方式は起動時の値を使う。温度 0 は両 GPU 数で K=4 / min-p 0.5 / greedy。`--spec`、`--spec-min-p`、`--draft-sampling` で明示的に上書きできる。二段語彙は採用しない。
 
 | GPU | 温度 0.6 | 温度 0.8 | 温度 1.0 |
 |---:|---|---|---|
