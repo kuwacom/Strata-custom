@@ -40,12 +40,13 @@ All 42 trial requests had zero prefix reuse and reached the 512-token output
 cap. These runs establish capacity and speed. Long-context retrieval accuracy
 and answer completion were not established. See the [runbook](runbook.md).
 
-## Integrated comparison
+## Earlier default-prefill comparison
 
 Source: `~/work/results/integrated/{same-day.md,RUNBOOK.md}`. This is a
 separate greedy A/B against upstream `8db8753d5`, with the integrated
-`1492fce93` engine. Both sides use K1 settings; rates differ from the
-original sampled baseline above. `safe` includes QSAB and has drafting off.
+`1492fce93` engine. Both sides use K1 controls for decode. The upstream arm uses default
+prefill, so this comparison includes launch-setting effects. Rates differ
+from the original sampled baseline above. `safe` includes QSAB and has drafting off.
 The measured `fast` uses MTP on both layouts. It predates DFlash2 on 1 GPU
 and the two small QSAB `safe` changes in the current presets.
 
@@ -76,3 +77,63 @@ In these QSAB rows, 2 GPU `fast` prefill was 3.53-9.14% slower than `safe`
 21.20-28.62% on 1 GPU and 25.41-40.00% on 2 GPUs. The separate 2 GPU
 no-QSAB arm reached +41.44% at 4K (`~/work/results/integrated/qsab.md`).
 The [driver check](hardware-and-setup.md#driver-update) is a narrower A/B.
+
+## Fast versus tuned upstream
+
+The Dec 12 same-day rerun separates launch settings from engine and drafter
+effects. Upstream `8db8753d5` runs with the same operational `safe` settings
+sent by the current launcher, including larger chunks, KV prefetch, and
+normal expert-cache policy. Upstream uses no drafter in this control and
+cannot use the custom paths. The candidate is `e5860ba15` with the
+`d7182e69a` engine: DFlash2 on 1 GPU and MTP on 2 GPUs. The comparison
+therefore includes both custom engine changes and drafting; it does not
+isolate the speed of the patch set or the drafter by itself.
+
+Three-run medians in tok/s, with ratios to the operational upstream control.
+Same input, driver 595.112.07, one request at a time, greedy, zero KV reuse,
+and up to 512 generated tokens. 512K runs restarted the server per trial.
+Source: `~/work/results/remeasure-e5860ba15/same-day.md` (first table and
+operational main reference).
+
+| Context | 1 GPU prefill | 1 GPU decode | 2 GPU prefill | 2 GPU decode |
+| ---: | ---: | ---: | ---: | ---: |
+| 4K | 380.26 (0.984x) | 49.08 (1.449x) | 523.88 (1.112x) | 59.80 (1.459x) |
+| 16K | 1516.21 (0.984x) | 47.38 (1.407x) | 1515.73 (0.935x) | 56.61 (1.381x) |
+| 32K | 1612.92 (0.981x) | 41.36 (1.240x) | 2041.77 (0.910x) | 64.38 (1.588x) |
+| 64K | 1979.62 (0.974x) | 43.09 (1.292x) | 2520.40 (0.951x) | 55.58 (1.385x) |
+| 128K | 2122.61 (1.001x) | 43.45 (1.337x) | 2923.43 (0.985x) | 55.47 (1.430x) |
+| 256K | 2024.92 (1.030x) | 42.50 (1.387x) | 3071.53 (1.020x) | 54.24 (1.463x) |
+| 512K | 1832.07 (1.080x) | 38.49 (1.351x) | 3071.23 (1.116x) | 49.35 (1.473x) |
+
+Decode improved +24.0-44.9% on 1 GPU and +38.1-58.8% on 2 GPUs. At 512K
+prefill improved +8.0% and +11.6%, respectively. The 512K custom `safe`
+arms were skipped. This sweep predates `08402555f`; the later
+[split MTP K/V batching](adopted.md#split-mtp-kv-batching) is a separate A/B.
+
+The earlier +173.98% 1 GPU `safe` prefill result at 512K used the
+upstream default-prefill control, with the old K1 harness. Much of that
+gain is available by enabling existing upstream settings. For example,
+at 1 GPU / 128K the new upstream operational control reached 2,120.94
+prefill tok/s vs 2,139.90 for custom `safe` (1.009x); the same-day
+upstream K1/default-prefill arm reached 798.22 tok/s. The remaining custom
+contributions are tracked separately: QSAB at long contexts, fused routed
+stream, T3, HC up, 64-expert batches, and drafting. Some apply only to
+specific modes; their effects should not be added together.
+
+## Operational settings and K1
+
+K1 is a diagnostic control. It pins `expert-cache=3100`, `pcie-frac=0` and
+`adapt-swaps=0` to help reproduce generated IDs. For practical `fast`,
+leave expert-cache sizing, PCIe allocation and adaptive swaps at their
+normal defaults; the launcher also disables suffix/lookup and uses the
+model's int8 KV. The historical [profile](profile.md) used auto cache and
+adaptation, closer to practical operation than K1.
+
+In the 1 GPU / 4K `safe` audit, the same `55b4f1def` build reached 33.70
+decode tok/s with operational settings, versus 28.87 with all K1 overrides.
+Holding the other settings fixed, disabling adaptive swaps cost 14.82%,
+fixing the expert cache at 3100 cost 4.65%, and setting `pcie-frac=0`
+changed decode by +0.16%, all relative to the operational build. These are
+one-at-a-time measurements in the direction of the K1 override, not
+additive gains. Generated output lengths and cache hit rates can change.
+Source: `~/work/results/remeasure-e5860ba15/audit-4k-decode.md`.

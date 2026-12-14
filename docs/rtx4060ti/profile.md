@@ -5,6 +5,14 @@ The baseline engine (`8db8753d5`, gpu-unlock enabled) was profiled at 4K,
 with the same baseline fixture (`r1`). The sources are
 `~/work/results/profile/{profile,builtin-table,trace-table}.md`.
 
+This was not a K1 run. The original engine logs show automatic expert
+cache sizing and live swaps (for example, 4,272 cache slots on 1 GPU at
+4K). That makes these profiles closer to [operational settings](baseline.md#operational-settings-and-k1)
+than to later deterministic A/B controls. Some follow-up trials used K1;
+do not treat their expert waits or hit rates as the operating baseline.
+Sources: `~/work/results/profile/builtin/1gpu/4096/engine.log` and
+`~/work/results/astra-research/next-steps.md`.
+
 ## Decode and prefill
 
 Decode percentages use decode wall time. Prefill percentages use the sum of

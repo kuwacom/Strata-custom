@@ -117,3 +117,15 @@ prefill quality evaluation did not establish broad non-inferiority.
 Sources: `~/work/results/s2-prefill/table.md`,
 `~/work/results/s2-prefill-followup/table.md`, and
 `~/work/results/quality-mtp/quality-prefill.md`.
+
+## Split MTP follow-up
+
+The first split K/V batching screen had more incomplete responses at 32K.
+In the expanded 2 GPU MTP-on comparison (200 JNLI questions in each of
+three passes), median accuracy was 70.0% off and 72.0% on; median
+incompletes fell from 30 to 27. The differences were within the off-run
+variation. The early extra incompletes reached the 512-token cap during
+reasoning; forced replay still showed some top-1 changes. The separate
+bounded quality gate passed with drafting off, so that pass is not a
+full MTP-on gate result. No direct comparison against quantization error
+was made. Source: `~/work/results/fast-quality-followup/report.md`.

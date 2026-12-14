@@ -9,7 +9,7 @@ command below calls for it. Do not run heavy builds during measurement.
 
 ## Launch presets
 
-Run from a checkout of `custom/rtx4060ti` at `f3fcae528`. Build a local CUDA
+Run from a checkout of `custom/rtx4060ti` at `08402555f`. Build a local CUDA
 image from that checkout first; the release image lacks the custom fused
 transfer and QSAB changes. See [Build it yourself](../DOCKER.md#build-it-yourself).
 The source build shown here targets Ada and omits the other model engines.
@@ -28,7 +28,7 @@ if [[ ! -e $STRATA_API_KEY_FILE ]]; then
   (umask 077; openssl rand -hex 24 > "$STRATA_API_KEY_FILE")
 fi
 flock --close /tmp/strata-gpu.lock scripts/rtx4060ti/start-server.sh \
-  1gpu-qsab 32768 qwen38-ud-iq4-xs-v31
+  1gpu-qsab 32768 qwen38-ud-iq4-xs-v31 fast
 ```
 
 The command takes `PRESET CONTEXT MODEL_SUBDIR [MODE] [SPILL_DIR]`.
@@ -44,14 +44,17 @@ Ctrl+C or stop its container. It uses one request slot and int8 KV.
 | `2gpu`, `2gpu-qsab` | `auto:16384` | On | On |
 | `2gpu-no-qsab` | `auto:16384` | On | Off |
 
-- `safe` (default) disables drafting and tail skip. QSAB `safe` also
+- `safe` (launcher default) is the no-drafter comparison; it also disables tail skip. QSAB `safe` also
   enables the HC up and 64-expert changes.
-- `fast` uses DFlash2 on 1 GPU and MTP on 2 GPUs. Install the pinned
-  drafter assets before launch. For DFlash2 place
+- Pass `fast` for practical operation. It uses context-specific DFlash2 on
+  1 GPU and MTP `spec=4 spec-min-p=0.5` on 2 GPUs. QSAB-enabled 2 GPU
+  `fast` also enables split MTP K/V batching. Install the pinned drafter
+  assets before launch. For DFlash2 place
   `qwen3.8-flash-next-dflash2.q4_0-selq4.pack` in
   `$STRATA_DATA_DIR/Strata-data/dflash2/`; the launcher binds it read-only.
   Confirm the actual drafter in the engine log.
-- `turbo` adds tail skip to `fast`. See
+- `turbo` is the tail-skip comparison, with different settings from `fast`
+  at 1 GPU / 32K and 512K and without split MTP K/V batching. See
   [Drafting quality](quality-policy.md#drafting-quality) for the gate results.
 
 To enable automatic SSD spill, pass an existing writable directory as the
@@ -64,8 +67,19 @@ cache, not the manual slot SAVE/RESTORE path.
 
 ```bash
 flock --close /tmp/strata-gpu.lock scripts/rtx4060ti/start-server.sh \
-  1gpu-qsab 131072 qwen38-ud-iq4-xs-v31 safe /mnt/sdb/kv-spill
+  1gpu-qsab 131072 qwen38-ud-iq4-xs-v31 fast /mnt/sdb/kv-spill
 ```
+
+## Reproduce operational results
+
+For the operational A/B, use the artifacts under
+`~/work/results/remeasure-e5860ba15/`. Run upstream `8db8753d5` with the
+operational `safe` launch settings and the candidate with `e5860ba15`
+`fast`. Keep driver, input, greedy sampling and zero prefix reuse matched,
+and use three runs per arm. Restart for every 512K trial. Keep this
+comparison separate from K1, and from an A/B of the later `08402555f`
+K/V batching switch. For the 120-request suite, SSD and endurance
+conditions, see `~/work/results/fast-practical/report.md`.
 
 ## Reproduce integrated results
 

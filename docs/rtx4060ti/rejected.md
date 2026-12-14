@@ -99,3 +99,44 @@ no confirmed speed-and-quality pass (`s2-route/report.md`). Tencent DFly2
 was set aside in the project assessment because there were no usable Qwen
 weights and its KV sharing assumes MLA rather than this model's GQA; no
 host measurement is on record (`~/work/mgmt/{implemented,status}.md`).
+
+## Operational setting trials
+
+`~/work/results/config-tuning/report.md` compared changes to `e5860ba15`
+`fast` at 4K and 128K on both layouts. None met the adoption criteria in
+that campaign. The geometric-mean decode changes for `adapt-min-gain=2.0`
+and `1.0` were -1.35% and -1.23%; reduced VRAM reserves of 572 and 444 MiB
+raised peak VRAM and changed decode by -3.47% and -0.79%. Tested DFlash2
+4K variants and MTP variants did not displace current settings. The
+split MTP K/V batching candidate was initially held because incompletes
+rose in the small sample; the later follow-up supported adoption.
+
+`adapt-decay=0.95` reached +1.46% geometrically but raised 2 GPU 128K
+peak VRAM by 10 MiB per card. `adapt-swaps=96` reached only +0.08% overall
+and lost 2.77% at 2 GPU / 128K. The enlarged short-task follow-up kept
+median accuracy and incompletes within off-run variation for both; neither
+was adopted on the speed and memory evidence. Source:
+`~/work/results/fast-quality-followup/report.md`.
+
+## Upstream v0.2.29 trial
+
+Trial merge `529100cd1` (`f3fcae528` plus upstream `7db50583b`) averaged
++0.39% geometrically across 20 primary throughput measurements. Generated
+IDs diverged in all three repeats of every measured old-base/trial cell,
+including `safe`. Fixed-prefix replay reproduced a ranking change, but
+the cause was not isolated. The base update was deferred. Sources:
+`~/work/results/upstream-trial/{merge-notes,measurements,replay-results}.md`.
+
+## Parallel agents
+
+The earlier MTP benchmark used `d7182e69a` at 32K only: 16 cells, three
+passes over the 120-request suite per cell. With 2 / 4 concurrent requests,
+aggregate throughput versus the same mode solo was -2.1% / +6.2% for
+1 GPU `safe`, -8.3% / -10.7% for 1 GPU `fast`, +13.8% / +23.5% for
+2 GPU `safe`, and -6.9% / -3.2% for 2 GPU `fast`. Per-request throughput
+fell in every layout and mode. The 1 GPU batched MTP fast/safe difference
+was +4.3% / -6.8% at concurrency 2 / 4 and includes prefill differences.
+On 2 GPUs batched MTP was disabled by the self-commit conflict, so the
+aggregate regression cannot be attributed to active batched MTP. Solo
+N-gram lookup did not improve `fast`; adding it to batch windows was
+set aside. 128K was not run. Sources: `~/work/results/parallel-bench/{notes,table}.md`.

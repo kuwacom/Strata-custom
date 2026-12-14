@@ -158,16 +158,44 @@ Source: `~/work/results/s2-dflash2/{s2-dflash2,tuned}.md`.
 | 2 | 4K | 58.79 | 65.15 | -9.8% |
 | 2 | 128K | 54.49 | 59.30 | -8.1% |
 
-Current `fast` is an opt-in speed choice. It uses DFlash2 on 1 GPU
-(`draft-conf=0.5`, `spec=6` at 4K and `spec=4` otherwise) and MTP on 2 GPUs
-(`spec=4`, `spec-min-p=0.5`, pipeline off). The best 2 GPU MTP arm at
-128K in the sweep used `spec=5`; the preset retains `spec=4` across contexts.
-The best settings at 32K and 512K are unverified. Both drafters failed
-the unchanged gate; see [the quality comparison](quality-policy.md#drafting-quality).
+Use `fast` for practical operation. On 1 GPU it uses the following
+DFlash2 settings (`e5860ba15`); on 2 GPUs it uses MTP `spec=4`,
+`spec-min-p=0.5`, pipeline off. The earlier 2 GPU MTP 128K sweep favored
+`spec=5`, but the later operational A/B kept `spec=4`.
+
+| 1 GPU context | `spec` | `draft-conf` |
+| ---: | ---: | ---: |
+| 4K | 6 | 0.5 |
+| 32K | 6 | 0.65 |
+| 512K | 8 | 0.65 |
+| Other | 4 | 0.5 |
+
+In `~/work/results/s2-dflash2-tune/results.md`, the chosen settings scored
+1.120x MTP at 32K and 1.044x at 512K. The 512K tuning ran with prefix reuse;
+the leading DFlash2 settings were nearly tied, and the cold three-run
+sweep was not done. The operational 512K sweep measured the selected
+setting without reuse. The earlier drafter variants failed the unchanged
+[quality gate](quality-policy.md#drafting-quality); no new full gate was
+run for the tuned 32K/512K variants.
+
+## Split MTP K/V batching
+
+`08402555f` enables `STRATA_SPLIT_MTP_BATCH=1` only for `2gpu` and
+`2gpu-qsab` in `fast`. This batches MTP K/V processing within a single
+request, separate from batching multiple agents. The same-day three-run
+comparison against prior `fast` found +1.76% / +7.05% prefill and
+-0.34% / +7.61% decode at 4K / 32K. The **+3.96%** geometric mean is
+across all four throughput measurements. Peak VRAM did not increase.
+The larger quality follow-up did not reproduce the initial increase in
+incompletes. The bounded gate passed with drafting off; the MTP-on
+checks used short tasks and forced replay. Source:
+`~/work/results/fast-quality-followup/report.md`.
 
 ## Tail skip
 
-`turbo` uses `fast` plus `STRATA_ROUTE_TAIL_SKIP=7`. The switch skips
+`turbo` enables `STRATA_ROUTE_TAIL_SKIP=7` for comparison. It does not
+inherit the tuned 1 GPU 32K/512K drafter settings or the 2 GPU `fast` K/V
+batching setting. The switch skips
 compute and transfer for nonresident experts whose highest rank in the
 verify window is in the last three positions of the top ten. In tests
 with the drafter held fixed, decode gains (geometric mean) were +22.63%
@@ -214,5 +242,36 @@ startup and the wait for the SSD write. One post-restart resend took
 a 1,024 MiB cap also prevented reuse for this 128K conversation.
 Source: `~/work/results/kv-spill-preset/{report,methods}.md` (`e08a4c1cb`
 launcher and `d7182e69a` engine). Its one `fast` arm used the older MTP
-configuration; SSD reuse with the current 1 GPU DFlash2 preset is unverified.
+configuration. The later DFlash2 result is below.
 See [Launch presets](runbook.md#launch-presets) to enable spill.
+
+## Practical workloads
+
+The `e5860ba15` harness ran the same 120 agent-style requests once per
+condition at 32K and 128K, concurrency 1. All requests completed at the
+protocol level. Client metrics below show median / p95. Source:
+`~/work/results/fast-practical/report.md`.
+
+| Fast layout | TTFT (s) | Client decode (tok/s) | Total (s) |
+| --- | ---: | ---: | ---: |
+| 1 GPU / 32K | 7.71 / 11.48 | 45.03 / 70.11 | 11.44 / 20.25 |
+| 2 GPUs / 32K | 5.69 / 14.46 | 59.47 / 81.91 | 8.77 / 19.64 |
+| 1 GPU / 128K | 7.76 / 11.53 | 42.48 / 54.87 | 11.66 / 20.63 |
+| 2 GPUs / 128K | 5.80 / 14.99 | 59.27 / 81.81 | 8.92 / 20.49 |
+
+On 1 GPU at 32K, `fast` finished sooner on 116/120 requests than `safe`.
+The output-cap rate on the four `fast` arms was 19.2-20.0%; the study
+reported no empty responses or flagged repetition. The 512K practical
+smoke used five requests per layout at a 512K allocation; it was not a
+full-length 512K input test.
+
+Each layout ran an hour of continuous requests, completing 295/295 on
+1 GPU and 377/377 on 2 GPUs. VRAM was flat from minute 10 to 60 and
+available host RAM changed by -0.12 / +0.08 GiB. No memory leak, Xid or
+OOM was observed in these runs. Longer endurance was not measured here.
+
+At 128K on 1 GPU, DFlash2 and automatic SSD spill worked together:
+TTFT fell from 61.06 s cold to 15.39 s on resend (three-run medians).
+All three reused 130,493 IDs, matched the 32 generated IDs, and recorded
+an SSD read. One post-restart resend took 15.38 s. These TTFTs do not
+include the time to evict and save the conversation.
