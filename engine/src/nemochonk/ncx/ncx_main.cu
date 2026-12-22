@@ -1440,7 +1440,7 @@ struct Engine {
     void forward(const int* ids, int T);
     void run_gdp(Layer& l, int T, bool skip_wo = false);  // skip_wo: stop before the output projection (the caller fuses it with the residual write)
     void run_dsa(Dsa& d, int p0, int T, bool skip_wo = false);
-    void logits(int row0, int n);
+    void logits(int row0, int n, const bf16* input = nullptr);
     void reset();
 };
 
@@ -4406,12 +4406,13 @@ void Engine::forward(const int* ids, int T) {
 }
 
 // logits of final-hidden rows [row0, row0+n) -> d_logits [n, VOCAB]
-void Engine::logits(int row0, int n) {
+void Engine::logits(int row0, int n, const bf16* input) {
     static const int dbg_skip = std::getenv("NCX_DBG_SKIP") ? std::atoi(std::getenv("NCX_DBG_SKIP")) : 0;
     if ((dbg_skip & 2) && n == 1) return;
-    qlin_f32(lm_head, d_final_h + (size_t)row0 * H, n, d_logits);
+    qlin_f32(lm_head, input ? input : d_final_h + (size_t)row0 * H, n, d_logits);
 }
 
+#include "ncx_engram.inc"
 #include "ncx_dmtp.inc"
 #include "ncx_fastmtp.inc"
 #include "ncx_fastmtp_prof.inc"
@@ -4558,7 +4559,7 @@ static int ncx_vmmtest() {
 #include "ncx_pptest.inc"
 
 int main(int argc, char** argv) {
-    if (argc < 2) { std::fprintf(stderr, "usage: ncx s5check|run|golden|dumptaps --model PACK ...\n"); return 1; }
+    if (argc < 2) { std::fprintf(stderr, "usage: ncx s5check|run|golden|dumptaps|engram-{dump,export,score,gen} --model PACK ...\n"); return 1; }
     {   // host wake-up policy of the per-layer router sync (NCX_SCHED=auto|spin|yield|block; spin measured no faster on the 3090 box)
         const char* sv = std::getenv("NCX_SCHED");
         const std::string sm = sv ? sv : "auto";
@@ -4597,6 +4598,8 @@ int main(int argc, char** argv) {
     if (cmd == "vmmtest") return ncx_vmmtest();  // elastic KV buffers: independence + kernel write / read-back
 #endif
     std::string model, ids_s, prompts, out, taps, teacher_dir, dmtp_path, vision_pack, vision_mode = "auto", image_path, ids_file;
+    std::string engram_h, engram_delta;
+    bool engram_compare = false;
     bool info_kv = false;
     bool vision_gpu = false;
     int gen = 0, max_prompts = 1 << 30, ctx = 8192, tmax = -1, first = 0;
@@ -4628,6 +4631,12 @@ int main(int argc, char** argv) {
         else if (a == "--vision-mode") vision_mode = nx();
         else if (a == "--image") image_path = nx();
         else if (a == "--ids-file") ids_file = nx();
+        else if (a == "--engram-h") engram_h = nx();
+        else if (a == "--engram-delta") {
+            engram_delta = nx();
+            if (engram_delta.empty()) return engram_error("--engram-delta requires a path");
+        }
+        else if (a == "--engram-compare") engram_compare = true;
         else if (a == "--taps") taps = nx();
         else if (a == "--max-prompts") max_prompts = std::atoi(nx().c_str());
         else if (a == "--first-prompt") first = std::atoi(nx().c_str());
@@ -4664,6 +4673,13 @@ int main(int argc, char** argv) {
     }
     if (cmd == "s5check") return cmd_s5check(model);
     if (cmd == "info") return cmd_info(model, info_kv);
+    const bool engram = cmd == "engram-dump" || cmd == "engram-export" || cmd == "engram-score" || cmd == "engram-gen";
+    if (engram && (!dmtp_path.empty() || spec_arg > 0 || !vision_pack.empty() || !taps.empty()))
+        return engram_error("Engram commands require text-only, non-speculative target inference");
+    if (engram && cmd != "engram-gen" && out.empty()) return engram_error("--out is required");
+    if ((cmd == "engram-dump" || cmd == "engram-score") && ids_file.empty()) return engram_error("--ids-file is required");
+    if (cmd == "engram-score" && (engram_h.empty() || (engram_compare && engram_delta.empty())))
+        return engram_error("--engram-h is required; --engram-compare also requires --engram-delta");
     if (cmd == "plan") {
         Engine pe;
         std::string err;
@@ -4705,7 +4721,7 @@ int main(int argc, char** argv) {
     e.peer_share0 = peer_share0_arg;
     e.vram_cap1_gib = vram_cap1;
     e.ram_gib = ram_gib_arg;
-    e.want_golden = (cmd == "golden");
+    e.want_golden = (cmd == "golden" || cmd == "engram-score");
     if (cmd == "image" && (vision_pack.empty() || image_path.empty() || ids_file.empty())) {
         std::fprintf(stderr, "image needs --vision, --image, --ids-file\n");
         return 1;
@@ -4758,6 +4774,10 @@ int main(int argc, char** argv) {
         ctx = ctx_need;
     }
     if (!e.load(model, ctx, tmax)) return 1;
+    if (cmd == "engram-dump") return engram_dump(e, ids_file, out);
+    if (cmd == "engram-export") return engram_export(e, out);
+    if (cmd == "engram-score") return engram_score(e, ids_file, engram_h, engram_delta, out, engram_compare);
+    if (cmd == "engram-gen") return engram_generate(e);
     if (!dmtp_path.empty() && !e.load_dmtp(dmtp_path)) return 1;
     if (cmd == "serve") {
         // greedy requests are decoded speculatively (draft from the request's predicted output and the history) when at least 40% of the experts are in the VRAM pool (below that the CPU experts matter more and are kept); --spec 0|1 overrides
