@@ -736,6 +736,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             S.begin(ids, next);
             if (mtp_live) e.mtp_note_tokens(&next, 1);
             const bool cpu_prev = e.cpu_experts_on;
+            const uint64_t cpu_calls0 = e.tier.cpu_expert_calls;
             e.cpu_experts_on = e.spec_allow_cpu_experts();
             std::vector<int> emitted;
             int y = next;
@@ -758,7 +759,8 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             }
             e.cpu_experts_on = cpu_prev;
             if (e.mtp.anchor_ready) { --e.mtp.mpos; e.mtp.anchor_ready = false; }
-            if (std::getenv("NCX_SPEC_DEBUG")) std::fprintf(stderr, "[ncx] spec end: live %zu pos %d gen %d finish %s mpos %d\n", live.size(), e.pos, gen_cnt, finish, e.mtp.mpos);
+            if (std::getenv("NCX_SPEC_DEBUG")) std::fprintf(stderr, "[ncx] spec end: live %zu pos %d gen %d finish %s mpos %d cpu_jobs %llu\n", live.size(), e.pos, gen_cnt, finish, e.mtp.mpos,
+                                                           (unsigned long long)(e.tier.cpu_expert_calls - cpu_calls0));
             pred_drafted = S.st.drafted[0]; pred_accepted = S.st.accepted[0];
             look_drafted = S.st.drafted[1]; look_accepted = S.st.accepted[1];
             mtp_drafted = S.st.drafted[2]; mtp_accepted = S.st.accepted[2];

@@ -584,7 +584,13 @@ struct Engine {
                || arch.cls == ncx::ArchClass::VOLTA || arch.cls == ncx::ArchClass::RDNA4 || arch.cls == ncx::ArchClass::RDNA3 || arch.cls == ncx::ArchClass::RDNA2;
     }
     int idx_tile() const {
-        if (max_ctx >= 524288) return 8;
+        if (max_ctx >= 524288) {
+#if !defined(STRATA_USE_HIP)
+            // Keep Ada above the 16-row WMMA minimum at the context limit. Budget for it in device-less plans too
+            if (!arch_ready || arch.cls == ncx::ArchClass::ADA) return 16;
+#endif
+            return 8;
+        }
         if (max_ctx >= 262144) return 16;
         return IDX_TILE;
     }
@@ -2180,6 +2186,8 @@ void Engine::setup_experts() {
     CK(cudaEventCreateWithFlags(&ev_ids, cudaEventDisableTiming));
     for (int i = 0; i < 2; ++i) { CK(cudaEventCreateWithFlags(&ev_cp[i], cudaEventDisableTiming)); CK(cudaEventCreateWithFlags(&ev_comp[i], cudaEventDisableTiming)); }
     {
+        const char* cpu_env = std::getenv("NCX_CPU_EXPERTS");
+        const bool cpu_auto = cpu_threads < 0 && cpu_env == nullptr;
         int thr = cpu_threads;
         if (thr < 0) {
             const unsigned hc = std::thread::hardware_concurrency();
@@ -2188,7 +2196,7 @@ void Engine::setup_experts() {
         if (cpu_threads < 0 && thr == 0 && acfg.cpu_on_pool_frac > 0 && (double)tier.nslots < acfg.cpu_on_pool_frac * (double)total_experts) thr = (int)std::min<unsigned>(8, std::max(1u, std::thread::hardware_concurrency()));  // sp-fleet: Turing with a small pool
 #if defined(STRATA_USE_HIP)
         // AMD / HIP: probe pinned H2D bandwidth with ASPM wake-up retries (PR #10436) so Gen1 idle sleep never misclassifies fast links.
-        if (thr > 0 && std::getenv("NCX_CPU_EXPERTS") == nullptr && cpu_threads < 0) {
+        if (thr > 0 && cpu_auto) {
             void* hp = nullptr;
             void* dp = nullptr;
             const size_t pb = 32u << 20;
@@ -2217,36 +2225,45 @@ void Engine::setup_experts() {
 #endif
         // Ampere class: when the pool already holds a large share of the experts the PCIe copy path is faster than computing the misses on the CPU (3090: 90.7 vs 83.7-85.5 tok/s)
         if (cpu_threads < 0 && acfg.cpu_off_pool_frac > 0 && (double)tier.nslots >= acfg.cpu_off_pool_frac * (double)total_experts) thr = 0;
-        if (cpu_threads < 0 && thr > 0 && link_gbs <= 0.0 && !std::getenv("NCX_CPU_EXPERTS")) {
+        if (cpu_env) thr = std::atoi(cpu_env);
+        bool probe_link = cpu_auto;
+#if !defined(STRATA_USE_HIP)
+        // Explicit Ada pools still need a link measurement for speculative verification, unless it is forced
+        probe_link = probe_link || (arch.cls == ncx::ArchClass::ADA && !std::getenv("NCX_SPEC_CPU"));
+#endif
+        if (probe_link && thr > 0 && link_gbs <= 0.0 && acfg.cpu_off_link_gbs > 0) {
             // Probe pinned H2D bandwidth with ASPM / Gen1 idle wake-up retry (PR #10436) using a light 32 MiB buffer so 8 GB cards never OOM during probe.
             void* hp = nullptr;
             void* dp = nullptr;
             const size_t nb = (size_t)32 << 20;
-            if (acfg.cpu_off_link_gbs > 0 && cudaMallocHost(&hp, nb) == cudaSuccess && cudaMalloc(&dp, nb) == cudaSuccess) {
+            if (cudaMallocHost(&hp, nb) == cudaSuccess && cudaMalloc(&dp, nb) == cudaSuccess) {
                 double best_gbs = 0.0;
                 for (int rep = 0; rep < 4; ++rep) {
-                    cudaMemcpy(dp, hp, nb, cudaMemcpyHostToDevice);
+                    if (cudaMemcpy(dp, hp, nb, cudaMemcpyHostToDevice) != cudaSuccess) break;
                     const double tb = now_s();
-                    cudaMemcpy(dp, hp, nb, cudaMemcpyHostToDevice);
-                    cudaMemcpy(dp, hp, nb, cudaMemcpyHostToDevice);
+                    if (cudaMemcpy(dp, hp, nb, cudaMemcpyHostToDevice) != cudaSuccess ||
+                        cudaMemcpy(dp, hp, nb, cudaMemcpyHostToDevice) != cudaSuccess) break;
                     const double cur = (2.0 * (double)nb) / std::max(1e-6, now_s() - tb) / 1e9;
                     if (cur > best_gbs) best_gbs = cur;
                     if (rep >= 1 && best_gbs >= 10.0) break;
                     if (cur < 10.0 && rep < 3) std::this_thread::sleep_for(std::chrono::milliseconds(15));
                 }
                 link_gbs = best_gbs;
-                const bool fast_link = link_gbs >= acfg.cpu_off_link_gbs;
-                // sp-itl: a fast link no longer switches the CPU experts off by itself: the CPU path is timed against the copy path once the pinned RAM tier exists (below)
-                if (fast_link && !(std::getenv("NCX_CPU_CALIB") && std::atoi(std::getenv("NCX_CPU_CALIB")) == 0)) cpu_calib = true;
-                else if (fast_link) thr = 0;
-                else cpu_admit = 2;  // slow link: promote an expert into VRAM after the 2nd CPU-served miss (3 -> 2: +4% 5060 Ti, +5% 4070 Ti)
-                std::fprintf(stderr, "[ncx] host link %.1f GB/s (pinned H2D): CPU experts %s (off at >= %.0f GB/s)\n", link_gbs, cpu_calib ? "to be timed against the copy path" : thr > 0 ? "on" : "off", acfg.cpu_off_link_gbs);
+                if (cpu_auto && link_gbs > 0.0) {
+                    const bool fast_link = link_gbs >= acfg.cpu_off_link_gbs;
+                    // sp-itl: a fast link no longer switches the CPU experts off by itself: the CPU path is timed against the copy path once the pinned RAM tier exists (below)
+                    if (fast_link && !(std::getenv("NCX_CPU_CALIB") && std::atoi(std::getenv("NCX_CPU_CALIB")) == 0)) cpu_calib = true;
+                    else if (fast_link) thr = 0;
+                    else cpu_admit = 2;  // slow link: promote an expert into VRAM after the 2nd CPU-served miss (3 -> 2: +4% 5060 Ti, +5% 4070 Ti)
+                    std::fprintf(stderr, "[ncx] host link %.1f GB/s (pinned H2D): CPU experts %s (off at >= %.0f GB/s)\n", link_gbs, cpu_calib ? "to be timed against the copy path" : thr > 0 ? "on" : "off", acfg.cpu_off_link_gbs);
+                } else if (link_gbs > 0.0) {
+                    std::fprintf(stderr, "[ncx] host link %.1f GB/s (pinned H2D): explicit CPU experts %d threads (spec cutoff %.0f GB/s)\n", link_gbs, thr, acfg.cpu_off_link_gbs);
+                }
             }
             if (dp) cudaFree(dp);
             if (hp) cudaFreeHost(hp);
             (void)cudaGetLastError();
         }
-        if (const char* v = std::getenv("NCX_CPU_EXPERTS")) thr = std::atoi(v);
         if (const char* v = std::getenv("NCX_CPU_ADMIT")) cpu_admit = std::max(1, std::atoi(v));
         if (thr > 0) {
             const size_t cpu_t = (size_t)std::max(1, std::min(Tmax, 8));  // CPU experts only run on decode_like (T <= 8): saves ~60 MiB VRAM vs sizing to Tmax=2048
@@ -3940,7 +3957,7 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
         bf16_linear(d_idx_qin, d.idx_wq_b, d_idx_q, T, IDX_HEADS * IDX_HD, H);
         static const bool topk_fast = !std::getenv("NCX_TOPK_FAST") || std::atoi(std::getenv("NCX_TOPK_FAST")) != 0;
         const bool det_topk = topk_fast || (p0 + T <= 8192);
-        const int base_tile = idx_tile();
+        const int base_tile = std::min(Tmax, idx_tile());
         int dyn_tile = base_tile;
         if (idx_scores_elems > 0 && p0 + T > 0) {
             const size_t fit = idx_scores_elems / (size_t)(p0 + T);
