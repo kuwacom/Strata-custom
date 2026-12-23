@@ -19,7 +19,11 @@ def main() -> None:
     output = state / 'config.json'
     cfg = json.loads(output.read_text())
     args = dict(zip(cfg['args'][::2], cfg['args'][1::2], strict=True))
-    args['--ple-gguf'] = '/models/Qwen4-35B-A3B-Enpitsu-JA-v2.1-Q4_K_M-00002-of-00002.gguf'
+    iq4_ple = profile.with_name('enpitsu-iq4xs-00002-of-00002.gguf')
+    if iq4_ple.is_file():
+        args['--ple-gguf'] = '/models/' + iq4_ple.name
+    else:
+        args['--ple-gguf'] = '/models/Qwen4-35B-A3B-Enpitsu-JA-v2.1-Q4_K_M-00002-of-00002.gguf'
     selected_profile = profile.with_name(chosen['profile_name']) if 'profile_name' in chosen else profile
     args['--expert-cache'] = str(chosen['cache'][0])
     args['--spec'] = str(chosen.get('spec', 4))
@@ -37,10 +41,19 @@ def main() -> None:
         del args['--mtp-draft-vocab']
         cfg['drafting'] = 'off'
     args.update({'--' + key: str(value) for key, value in chosen.get('args', {}).items()})
+    if cfg['parallel'] == 4:
+        # スロット用のVRAMを先に確保し、残容量の範囲でexpertを配置する
+        args['--expert-cache'] = 'auto'
+        if int(gpu) == 2:
+            args['--batch-groups'] = '2'
+        if cfg['drafting'] != 'off':
+            cfg['env'].update(STRATA_BATCH_MTP='1', STRATA_PIPED_MTP='1')
     cfg['args'] = [item for pair in args.items() for item in pair] + chosen.get('flags', [])
     cfg['env'].update(chosen.get('env', {}))
     cfg['sampling'].update(presets['sampling'])
     cfg['model_name'] = 'qwen4-35b-a3b-enpitsu-ja-v2.1'
+    if iq4_ple.is_file():
+        cfg['model_name'] += '-iq4-xs'
     output.write_text(json.dumps(cfg, indent=2) + '\n')
 
 

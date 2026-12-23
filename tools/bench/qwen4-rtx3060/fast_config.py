@@ -33,6 +33,7 @@ def main():
     parser.add_argument('ctx', type=int)
     parser.add_argument('state', type=Path)
     parser.add_argument('profile', type=Path)
+    parser.add_argument('--parallel', type=int, choices=(1, 4), default=1)
     parser.add_argument('--temperature', type=float, choices=(0, 0.6, 0.8, 1.0), default=0.8)
     parser.add_argument('--spec', type=int, choices=(2, 3, 4, 5))
     parser.add_argument('--spec-min-p', choices=('0.3', '0.5', '0.7'))
@@ -104,7 +105,7 @@ def main():
     cfg = {'exe': opt.engine, 'lib_dirs': [str(Path(opt.engine).parent)],
            'args': [str(item) for key, value in args.items() for item in (f'--{key}', value)],
            'arch': 'qwen4exp_q4_lite', 'model_name': 'qwen4-35b-a3b-ud-iq4_xs', 'backend': 'cuda',
-           'gpu': list(range(opt.gpu)), 'parallel': 1, 'drafting': 'manual', 'thinking': 'on',
+           'gpu': list(range(opt.gpu)), 'parallel': opt.parallel, 'drafting': 'manual', 'thinking': 'on',
            'sampling': {'temperature': opt.temperature, 'top_p': 0.95}, 'tokenizer': '/models/pack-trunk40/tokenizer',
            'cwd': '/cell', 'log': '/cell/engine.log', 'api_key': 'none', 'env': env}
     (opt.state / 'config.json').write_text(json.dumps(cfg, indent=2) + '\n')

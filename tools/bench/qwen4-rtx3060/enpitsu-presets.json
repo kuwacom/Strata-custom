@@ -100,6 +100,7 @@
     },
     "2/32768": {
       "model": "X3",
+      "model_dir": "X3-IQ4_XS",
       "image": "strata:qwen4-enpitsu-kq-sm86",
       "split": 21,
       "cache": [
