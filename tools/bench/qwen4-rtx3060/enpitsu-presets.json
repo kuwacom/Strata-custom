@@ -1,0 +1,180 @@
+{
+  "sampling": {
+    "temperature": 0.8,
+    "top_p": 0.95,
+    "min_p": 0.5
+  },
+  "cells": {
+    "1/4096": {
+      "model": "X3",
+      "image": "strata:qwen4-enpitsu-sm86",
+      "args": {
+        "vram-reserve-mib": 510
+      },
+      "cache": [
+        3606
+      ],
+      "env": {
+        "STRATA_PF_FUSED_Q4K_DOWN": "0"
+      }
+    },
+    "1/32768": {
+      "model": "X3",
+      "image": "strata:qwen4-enpitsu-sm86",
+      "args": {
+        "vram-reserve-mib": 512
+      },
+      "cache": [
+        3408
+      ],
+      "env": {
+        "STRATA_PF_FUSED_Q4K_DOWN": "0"
+      }
+    },
+    "1/131072": {
+      "model": "X3",
+      "image": "strata:qwen4-enpitsu-sm86",
+      "args": {
+        "vram-reserve-mib": 512
+      },
+      "cache": [
+        2754
+      ],
+      "env": {
+        "STRATA_PF_FUSED_Q4K_DOWN": "0"
+      }
+    },
+    "1/262144": {
+      "model": "X3",
+      "image": "strata:qwen4-enpitsu-sm86",
+      "args": {
+        "vram-reserve-mib": 512
+      },
+      "cache": [
+        1879
+      ],
+      "env": {
+        "STRATA_PF_FUSED_Q4K_DOWN": "0"
+      }
+    },
+    "1/524288": {
+      "model": "X3",
+      "image": "strata:qwen4-enpitsu-sm86",
+      "args": {
+        "vram-reserve-mib": 512
+      },
+      "cache": [
+        3022
+      ],
+      "env": {
+        "STRATA_PF_FUSED_Q4K_DOWN": "0"
+      }
+    },
+    "1/1048576": {
+      "model": "X3",
+      "image": "strata:qwen4-enpitsu-sm86",
+      "args": {
+        "vram-reserve-mib": 512
+      },
+      "cache": [
+        2673
+      ],
+      "env": {
+        "STRATA_PF_FUSED_Q4K_DOWN": "0"
+      }
+    },
+    "2/4096": {
+      "model": "X3",
+      "image": "strata:qwen4-enpitsu-sm86",
+      "args": {
+        "vram-reserve-mib": 512
+      },
+      "split": 21,
+      "cache": [
+        4502,
+        4353
+      ],
+      "env": {
+        "STRATA_PF_FUSED_Q4K_DOWN": "0"
+      }
+    },
+    "2/32768": {
+      "model": "X3",
+      "image": "strata:qwen4-enpitsu-kq-sm86",
+      "split": 21,
+      "cache": [
+        4417,
+        4237
+      ],
+      "args": {
+        "vram-reserve-mib": 512,
+        "pcie-frac": 0.1
+      },
+      "env": {
+        "STRATA_PF_FUSED_Q4K_DOWN": "1"
+      },
+      "spec": 4,
+      "profile_name": "expert-profile-2gpu-32768.bin"
+    },
+    "2/131072": {
+      "model": "X3",
+      "image": "strata:qwen4-enpitsu-sm86",
+      "args": {
+        "vram-reserve-mib": 512
+      },
+      "split": 20,
+      "cache": [
+        4134,
+        3819
+      ],
+      "env": {
+        "STRATA_PF_FUSED_Q4K_DOWN": "0"
+      }
+    },
+    "2/262144": {
+      "model": "X3",
+      "image": "strata:qwen4-enpitsu-sm86",
+      "args": {
+        "vram-reserve-mib": 512
+      },
+      "split": 20,
+      "cache": [
+        3749,
+        3302
+      ],
+      "env": {
+        "STRATA_PF_FUSED_Q4K_DOWN": "0"
+      }
+    },
+    "2/524288": {
+      "model": "X3",
+      "image": "strata:qwen4-enpitsu-sm86",
+      "args": {
+        "vram-reserve-mib": 512
+      },
+      "split": 21,
+      "cache": [
+        4229,
+        4030
+      ],
+      "env": {
+        "STRATA_PF_FUSED_Q4K_DOWN": "0"
+      }
+    },
+    "2/1048576": {
+      "model": "X3",
+      "image": "strata:qwen4-enpitsu-sm86",
+      "args": {
+        "vram-reserve-mib": 512
+      },
+      "split": 21,
+      "cache": [
+        4015,
+        3805
+      ],
+      "env": {
+        "STRATA_PF_FUSED_Q4K_DOWN": "0"
+      }
+    }
+  }
+}

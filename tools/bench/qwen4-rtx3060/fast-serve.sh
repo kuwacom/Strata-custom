@@ -13,8 +13,8 @@ case $ctx in
 esac
 mode=${FAST_MODE:-serve}
 image=${FAST_IMAGE:-strata:qwen4-main3-sm86}
-models="$HOME/models/qwen4-35b-a3b-iq4xs"
-draft="$HOME/models/qwen4-35b-a3b"
+models=${FAST_MODEL_DIR:-$HOME/models/qwen4-35b-a3b-iq4xs}
+draft=${FAST_DRAFT_DIR:-$HOME/models/qwen4-35b-a3b}
 if [[ $mode == serve ]]; then
     results=${FAST_RESULTS:-$HOME/work/results/qwen4-loop16}
 else
@@ -41,7 +41,7 @@ if [[ $mode == bench ]]; then
 else
     mkdir -p "$state"
 fi
-python3 -B "$root/fast_config.py" "$gpu" "$ctx" "$state" "$models/expert-profile.bin" "$@"
+python3 -B "${FAST_CONFIG_PATH:-$root/fast_config.py}" "$gpu" "$ctx" "$state" "$models/expert-profile.bin" "$@"
 if [[ $mode == config ]]; then
     cat "$state/config.json"
     exit
