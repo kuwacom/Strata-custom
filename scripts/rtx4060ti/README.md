@@ -4,8 +4,8 @@ r02gpu01(RTX 4060 Ti 16 GiB × 2)で、`strata serve` の OpenAI 互換 API を�
 
 | プリセット | エンジン / モデル | 構成 |
 |---|---|---|
-| `1gpu-pack` | `ncx` / Ultra pack | CPU expert 28 スレッド、DMTP5 |
-| `2gpu-pack` | `ncx` / Ultra pack | 部分常駐の peer pool、DMTP5 |
+| `1gpu-pack` | `ncx` / Ultra pack | CPU expert 28 スレッド、DMTP5、conversation cache 2048 MiB |
+| `2gpu-pack` | `ncx` / Ultra pack | 部分常駐の peer pool、DMTP5、`--tmax 4096`、conversation cache 2048 MiB |
 | `1gpu-gguf` | `strata-nemochonk` / Unsloth `UD-Q4_K_XL` | `--promote 32 --chunk 512` |
 | `2gpu-gguf` | `strata-nemochonk` / Unsloth `UD-Q4_K_XL` | peer-direct、`--promote 32 --chunk 512`、MTP + lookup |
 
