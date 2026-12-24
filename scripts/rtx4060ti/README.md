@@ -29,7 +29,7 @@ pack の DMTP5 は温度 0 のときだけ働きます。温度を指定しな�
 
 ```bash
 export STRATA_IMAGE=38af6efff1e5   # python3 と CUDA 13 ランタイムを持つビルド用イメージ
-export STRATA_NEMOCHONK_BIN_DIR=$HOME/work/results/nemochonk/unsloth/tuning/bin   # f6c10f7d8 の ncx / strata-nemochonk
+export STRATA_NEMOCHONK_BIN_DIR=$HOME/work/wt/nemochonk/build   # ncx / strata-nemochonk
 export STRATA_NEMOCHONK_PACK_DIR=/mnt/sdb/models/nemochonk-nano-ultra
 export STRATA_NEMOCHONK_GGUF_DIR=/mnt/sdb/models/nemochonk-unsloth-q4kxl   # gguf のみ
 export STRATA_NEMOCHONK_TOKENIZER_DIR=$HOME/work/results/nemochonk/baseline/tokenizer
