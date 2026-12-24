@@ -22,6 +22,8 @@ def main() -> None:
     iq4_ple = profile.with_name('enpitsu-iq4xs-00002-of-00002.gguf')
     if iq4_ple.is_file():
         args['--ple-gguf'] = '/models/' + iq4_ple.name
+        if gpu == '2' and cfg['parallel'] == 1:
+            chosen = {**chosen, **presets['iq4_xs_single'].get(key, {})}
     else:
         args['--ple-gguf'] = '/models/Qwen4-35B-A3B-Enpitsu-JA-v2.1-Q4_K_M-00002-of-00002.gguf'
     selected_profile = profile.with_name(chosen['profile_name']) if 'profile_name' in chosen else profile
