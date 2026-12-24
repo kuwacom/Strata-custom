@@ -598,7 +598,9 @@ struct Engine {
     int pp_begin(int n_tokens, int tmax);  // returns the chunk size the caller should use for a prefill of n_tokens rows (Tmax when the borrow is not possible / not useful)
     void pp_end();
     void fetch_experts_batch(const int* gs, const int* slots, int count, cudaStream_t cs);
-    void prefill_super(const int* ids, int M_tot, bool want_last_logits);
+    // prefill_super の chunk の並び (offset, rows)。cut > 0 なら絶対位置が cut の倍数の所でも切る
+    std::vector<std::pair<int, int>> super_chunks(int at, int M_tot, int cut) const;
+    void prefill_super(const int* ids, int M_tot, bool want_last_logits, int cut = 0);
     void prefill_prompt(const int* ids, int n_tokens, int tmax, bool want_last_logits);
     int* h_cpidx_pin = nullptr;     // pinned CPU-expert pair indices (a pageable cudaMemcpyAsync is synchronous on HIP)
     int32_t* h_ids = nullptr;       // pinned [Tmax*10]
@@ -1365,6 +1367,7 @@ struct Engine {
         return link_gbs > 0.0 && link_gbs < link_cut;
     }
     std::function<void(const char*, const void*, size_t)> sub_cb;  // debug (ncx ident): named intermediates of a layer, device pointer + bytes for all rows
+    std::function<void(Layer&, int)> gdp_cb;  // prefill_super の GDP 層が chunk を終えるたびに (層, chunk の終端位置) で呼ぶ
     struct Mtp {
         bool loaded = false;
         ncx::Pack pack;
@@ -3052,9 +3055,20 @@ void Engine::fetch_experts_batch(const int* gs, const int* slots, int count, cud
     }
 }
 
-void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
-    const int C = pp_T;
-    const int S = (M_tot + C - 1) / C;
+std::vector<std::pair<int, int>> Engine::super_chunks(int at, int M_tot, int cut) const {
+    std::vector<std::pair<int, int>> chunks;
+    for (int off = 0; off < M_tot;) {
+        int Tc = std::min(pp_T, M_tot - off);
+        if (cut > 0) Tc = std::min(Tc, cut - (at + off) % cut);
+        chunks.push_back({off, Tc});
+        off += Tc;
+    }
+    return chunks;
+}
+
+void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits, int cut) {
+    const std::vector<std::pair<int, int>> chunks = super_chunks(pos, M_tot, cut);
+    const int S = (int)chunks.size();
     if (pos + M_tot > max_ctx) { std::fprintf(stderr, "prefill_super: pos=%d + M=%d exceeds max_ctx=%d\n", pos, M_tot, max_ctx); std::exit(4); }
     if (kv_elastic) {
         if (!ensure_kv_for(pos + M_tot)) { std::fprintf(stderr, "elastic KV: out of memory growing to %d tokens\n", pos + M_tot); std::exit(5); }
@@ -3062,8 +3076,7 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
     kv_ensure(pos + M_tot);
     // Step 0: embed all S chunks into d_lm_streams (synchronize before reusing pinned h_emb_raw on c > 0)
     for (int c = 0; c < S; ++c) {
-        const int off = c * C;
-        const int Tc = std::min(C, M_tot - off);
+        const int off = chunks[(size_t)c].first, Tc = chunks[(size_t)c].second;
         if (c > 0) CK(cudaStreamSynchronize(st));
         embed_rows(ids + off, Tc);
         nc_embed_to_wide_streams(d_emb, d_lm_streams + (size_t)off * R * H, Tc, H, R, st);
@@ -3094,13 +3107,13 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
         Layer& l = L[(size_t)li];
         if (l.ffn != 2) {
             for (int c = 0; c < S; ++c) {
-                const int off = c * C;
-                const int Tc = std::min(C, M_tot - off);
+                const int off = chunks[(size_t)c].first, Tc = chunks[(size_t)c].second;
                 d_streams = d_lm_streams + (size_t)off * R * H;
                 if (l.mixer) {
                     nc_wide_read_rmsnorm(d_streams, l.a_read, l.attn_norm, d_normed, Tc, H, R, EPS, st, false, nullptr);
                     if (l.mixer == 1) run_gdp(l, Tc, true);
                     else run_dsa(l.dsa, pos + off, Tc, true);
+                    if (l.mixer == 1 && gdp_cb) gdp_cb(l, pos + off + Tc);
                     qlin_write(l.mixer == 1 ? l.gdp.wo : l.dsa.wo, (bf16*)(l.mixer == 1 ? d_gdp_onorm : d_dsa_o), Tc, false, l.a_write, l.a_ret, d_mixer, nullptr);
                 }
                 if (l.ffn == 1) {
@@ -3114,8 +3127,7 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
         }
         // MoE layer: B1 = router + down + mixer for all S chunks in exact sequential order
         for (int c = 0; c < S; ++c) {
-            const int off = c * C;
-            const int Tc = std::min(C, M_tot - off);
+            const int off = chunks[(size_t)c].first, Tc = chunks[(size_t)c].second;
             d_streams = d_lm_streams + (size_t)off * R * H;
             nc_wide_read_rmsnorm(d_streams, l.sc_read, l.sc_norm, d_shortcut, Tc, H, R, EPS, st, false, nullptr);
             nc_bf16_linear_f32(cb, d_shortcut, l.gate, d_router, Tc, NEXP, H, st);
@@ -3125,14 +3137,14 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
                 nc_wide_read_rmsnorm(d_streams, l.a_read, l.attn_norm, d_normed, Tc, H, R, EPS, st, false, nullptr);
                 if (l.mixer == 1) run_gdp(l, Tc, true);
                 else run_dsa(l.dsa, pos + off, Tc, true);
+                if (l.mixer == 1 && gdp_cb) gdp_cb(l, pos + off + Tc);
                 qlin_write(l.mixer == 1 ? l.gdp.wo : l.dsa.wo, (bf16*)(l.mixer == 1 ? d_gdp_onorm : d_dsa_o), Tc, false, l.a_write, l.a_ret, d_mixer, nullptr);
             }
         }
         // B2 = routed experts: resident first, then each off-card staging group ONCE across all S chunks!
         const ncx::ExpDesc* d_tab_res = d_pp_res_tab + (size_t)l.moe_slot * NEXP;
         for (int c = 0; c < S; ++c) {
-            const int off = c * C;
-            const int Tc = std::min(C, M_tot - off);
+            const int off = chunks[(size_t)c].first, Tc = chunks[(size_t)c].second;
             ncx::launch_expert_prep(d_lm_latent + (size_t)off * LAT, Tc, xs, st);
             ncx::set_expert_rows(Tc);
             ncx::launch_expert_pairs(d_tab_res, d_lm_ids + (size_t)off * TOPK, nullptr, Tc * TOPK, TOPK, CLAMP, d_e8p, xs, st);
@@ -3150,8 +3162,7 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
             CK(cudaStreamWaitEvent(st, ev_cp[h], 0));
             const ncx::ExpDesc* d_tab_g = d_pp_stg_tabs + (size_t)gi * NEXP;
             for (int c = 0; c < S; ++c) {
-                const int off = c * C;
-                const int Tc = std::min(C, M_tot - off);
+                const int off = chunks[(size_t)c].first, Tc = chunks[(size_t)c].second;
                 ncx::launch_expert_prep(d_lm_latent + (size_t)off * LAT, Tc, xs, st);
                 ncx::set_expert_rows(Tc);
                 ncx::launch_expert_pairs(d_tab_g, d_lm_ids + (size_t)off * TOPK, nullptr, Tc * TOPK, TOPK, CLAMP, d_e8p, xs, st);
@@ -3163,8 +3174,7 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
         }
         // B3 = up projection + shared expert + wide write for all S chunks
         for (int c = 0; c < S; ++c) {
-            const int off = c * C;
-            const int Tc = std::min(C, M_tot - off);
+            const int off = chunks[(size_t)c].first, Tc = chunks[(size_t)c].second;
             d_streams = d_lm_streams + (size_t)off * R * H;
             ncx::launch_f32_to_bf16(d_lm_zacc + (size_t)off * LAT, d_zroute, (size_t)Tc * LAT, st);
             nc_rmsnorm_bf16(d_zroute, ones768, d_znorm, Tc, LAT, EPS, st);
@@ -3177,8 +3187,7 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
     }
     d_streams = saved_streams;
     if (want_last_logits) {
-        const int off = (S - 1) * C;
-        const int Tc = M_tot - off;
+        const int off = chunks.back().first, Tc = chunks.back().second;
         nc_wide_read_rmsnorm(d_lm_streams + (size_t)off * R * H, readout, final_norm, d_final_h, Tc, H, R, EPS, st, false, nullptr);
         logits(Tc - 1, 1);
     }

@@ -72,6 +72,13 @@ struct NcxCkpt {
 
 static size_t ncx_ckpt_layer_bytes() { return (size_t)(DQ + DK + DV) * 3 * 2 + (size_t)GDP_HEADS * GDP_V * GDP_QK * 4; }
 
+static void ncx_ckpt_copy_layer(Engine& e, const Layer& l, uint8_t* b) {
+    CK(cudaMemcpyAsync(b, l.gdp.q_conv, (size_t)DQ * 6, cudaMemcpyDeviceToHost, e.st));
+    CK(cudaMemcpyAsync(b + (size_t)DQ * 6, l.gdp.k_conv, (size_t)DK * 6, cudaMemcpyDeviceToHost, e.st));
+    CK(cudaMemcpyAsync(b + (size_t)(DQ + DK) * 6, l.gdp.v_conv, (size_t)DV * 6, cudaMemcpyDeviceToHost, e.st));
+    CK(cudaMemcpyAsync(b + (size_t)(DQ + DK + DV) * 6, l.gdp.ssm, (size_t)GDP_HEADS * GDP_V * GDP_QK * 4, cudaMemcpyDeviceToHost, e.st));
+}
+
 static void ncx_ckpt_save(Engine& e, NcxCkpt& c) {
     c.blob.resize(ncx_ckpt_layer_bytes() * 32);
     size_t off = 0;
@@ -79,10 +86,7 @@ static void ncx_ckpt_save(Engine& e, NcxCkpt& c) {
         if (l.mixer != 1) continue;
         if (off + ncx_ckpt_layer_bytes() > c.blob.size()) c.blob.resize(off + ncx_ckpt_layer_bytes());
         uint8_t* b = c.blob.data() + off;
-        CK(cudaMemcpyAsync(b, l.gdp.q_conv, (size_t)DQ * 6, cudaMemcpyDeviceToHost, e.st));
-        CK(cudaMemcpyAsync(b + (size_t)DQ * 6, l.gdp.k_conv, (size_t)DK * 6, cudaMemcpyDeviceToHost, e.st));
-        CK(cudaMemcpyAsync(b + (size_t)(DQ + DK) * 6, l.gdp.v_conv, (size_t)DV * 6, cudaMemcpyDeviceToHost, e.st));
-        CK(cudaMemcpyAsync(b + (size_t)(DQ + DK + DV) * 6, l.gdp.ssm, (size_t)GDP_HEADS * GDP_V * GDP_QK * 4, cudaMemcpyDeviceToHost, e.st));
+        ncx_ckpt_copy_layer(e, l, b);
         off += ncx_ckpt_layer_bytes();
     }
     c.blob.resize(off);
@@ -438,12 +442,14 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                      (int)len, n_ck, pb / 1048576.0, (now_s() - tp0) * 1000.0, parked.size(), conv_cache_slots,
                      parked_bytes / 1048576.0, conv_cache_mib, (unsigned long long)park_evictions);
     };
-    auto add_ckpt = [&]() {
-        if (!prefix_cache || e.pos < 16 || live.size() < (size_t)e.pos) return;
+    // ready: super-batch の途中の境界で取り出し済みの checkpoint (省略時は現在位置の state を退避する)
+    auto add_ckpt = [&](NcxCkpt* ready = nullptr) {
+        const size_t at = ready ? ready->toks.size() : (size_t)e.pos;
+        if (!prefix_cache || at < 16 || live.size() < at) return;
         std::vector<NcxImgSig> c_imgs;
-        if (!imgs_at_pos((size_t)e.pos, c_imgs)) return;
+        if (!imgs_at_pos(at, c_imgs)) return;
         for (auto& c : cks) {
-            if (c.toks.size() == (size_t)e.pos && ncx_lcp(c.toks, live, c.toks.size()) == c.toks.size() &&
+            if (c.toks.size() == at && ncx_lcp(c.toks, live, c.toks.size()) == c.toks.size() &&
                 c.imgs.size() == c_imgs.size() && ncx_imgs_match_live(c.imgs, c_imgs)) {
                 c.used = ++clock;
                 return;
@@ -455,9 +461,10 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             cks.erase(cks.begin() + (long)v);
         }
         NcxCkpt c;
-        c.toks.assign(live.begin(), live.begin() + e.pos);
+        if (ready) c = std::move(*ready);
+        else c.toks.assign(live.begin(), live.begin() + at);
         c.imgs = std::move(c_imgs);
-        ncx_ckpt_save(e, c);
+        if (!ready) ncx_ckpt_save(e, c);
         c.used = ++clock;
         cks.push_back(std::move(c));
     };
@@ -663,7 +670,78 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         bool stopped = false;
         double last_pp = t0;
         const int ppc = has_new_img_tokens ? tmax : e.pp_begin(n - o, tmax);  // sp-pp-pool: big prefill chunk on the row scratch borrowed from the cold hot slots (restored by the first decode step)
+        // Use prefill_super() (#10480) for leading large spans so each off-card MoE expert crosses PCIe once per super-chunk
+        // instead of once per 4K e.forward() call. Keep the final mtp_tail tokens on e.forward() so mtp_prefill_chunk() has exact d_final_h.
+        const bool use_super = !has_new_img_tokens && e.pp_on && e.pp_lm_on && !e.prof;
+        const int mtp_tail = (mtp_live && e.mtp.loaded) ? (e.mtp.W_mtp + 2) : 0;
+        const int super_cap = std::max(e.pp_T, e.pp_super_T);
+        bool used_super = false;
+        size_t n_gdp = 0;
+        for (const auto& l : e.L) n_gdp += l.mixer == 1;
         while (o < n) {
+            // 端数の forward (T <= 8) は借用を返す (pp_end) ので、pp_on は毎回確かめる
+            if (use_super && e.pp_on && (n - o) > mtp_tail && (n - o) > e.pp_T) {
+                int step = std::min(super_cap, (n - o) - mtp_tail);
+                const int rem = (o + step) % 4096;
+                if (rem != 0 && (o + step) < n && step > e.pp_T + rem) step -= rem;
+                // 内側の checkpoint を取る場合だけ、chunk を 4096 境界でも切る (forward 経路と同じ区切り)
+                const int cut = prefix_cache ? 4096 : 0;
+                // BF16 KV の借用 chunk は split バッファがなく、1〜8 行の chunk は prefill_super で落ちる。その手前で super を終えて forward に回す
+                for (const auto& ch : e.super_chunks(o, step, cut)) {
+                    if (ch.second <= 8) { step = ch.first; break; }
+                }
+                if (step > e.pp_T) {
+                    const bool is_last = (o + step == n);
+                    // 直前が forward なら、scratch slot を使うコピーと計算の完了を待つ
+                    if (!used_super) { CK(cudaStreamSynchronize(e.st)); CK(cudaStreamSynchronize(e.stc)); }
+                    // super の内側の 4096 境界の checkpoint。LRU で残るのは後ろの max_ckpts 個だけなので、それより前は取らない
+                    std::vector<NcxCkpt> mid;
+                    if (prefix_cache) {
+                        for (int p = std::max((o / 4096 + 1) * 4096, ((o + step - 1) / 4096 - max_ckpts + 1) * 4096); p < o + step; p += 4096) {
+                            mid.emplace_back();
+                            mid.back().toks.assign(live.begin(), live.begin() + p);
+                            mid.back().blob.resize(n_gdp * ncx_ckpt_layer_bytes());
+                        }
+                    }
+                    if (!mid.empty()) e.gdp_cb = [&](Layer& l, int end) {
+                        for (auto& c : mid) {
+                            if ((int)c.toks.size() != end) continue;
+                            size_t gi = 0;
+                            for (const auto& x : e.L) { if (&x == &l) break; gi += x.mixer == 1; }
+                            ncx_ckpt_copy_layer(e, l, c.blob.data() + gi * ncx_ckpt_layer_bytes());
+                        }
+                    };
+                    e.prefill_super(ids.data() + o, step, /*want_last_logits=*/is_last, cut);
+                    e.gdp_cb = nullptr;
+                    // super の範囲は MTP の window より前なので K/V は作られない。mpos を forward 経路と同じにして checkpoint の mtp_ok を揃える
+                    if (mtp_live) mtp_prefill_chunk(e, ids.data(), o, step, n, have_prev);
+                    for (auto& c : mid) {
+                        c.mtp_ok = mtp_live;
+                        if (mtp_live) {
+                            c.hprev.resize((size_t)H);
+                            CK(cudaMemcpyAsync(c.hprev.data(), e.mtp.h_prev, (size_t)H * 2, cudaMemcpyDeviceToHost, e.st));
+                            CK(cudaStreamSynchronize(e.st));
+                        }
+                        add_ckpt(&c);
+                    }
+                    used_super = true;
+                    o += step;
+                    if (o < n && o % 4096 == 0) add_ckpt();
+                    const double nw = now_s();
+                    if (nw - last_pp > 0.25 || o == n) {
+                        std::printf("PP %d %d %.2f %.2f\n", o, n, (nw - t0) * 1000.0, (o - reused) / std::max(1e-9, nw - t0));
+                        std::fflush(stdout);
+                        last_pp = nw;
+                    }
+                    if (stop_req()) { stopped = true; break; }
+                    continue;
+                }
+            }
+            if (used_super) {
+                CK(cudaStreamSynchronize(e.st));
+                CK(cudaStreamSynchronize(e.stc));
+                used_super = false;
+            }
             int T = std::min(ppc, n - o);
             const int to4k = 4096 - (o % 4096);
             if (to4k < T) T = to4k;
@@ -681,6 +759,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             }
             if (stop_req()) { stopped = true; break; }
         }
+        if (used_super) { CK(cudaStreamSynchronize(e.st)); CK(cudaStreamSynchronize(e.stc)); used_super = false; }
         const double pp_ms = (now_s() - t0) * 1000.0;
         if (stopped) {
             if (e.pp_on) e.pp_end();
