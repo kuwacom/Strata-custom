@@ -7,16 +7,18 @@ case $(basename -- "$0") in
     *) gpu=${1:?GPU数を指定してください}; shift ;;
 esac
 usage() {
-    printf '利用法: strata-qwen4-enpitsu-{1gpu,2gpu} <ctx> [--q4-k] [--parallel 4]\n' >&2
+    printf '利用法: strata-qwen4-enpitsu-{1gpu,2gpu} <ctx> [--q4-k] [--parallel 4 | --agent]\n' >&2
     exit 64
 }
 (( $# )) || usage
 ctx=$1; shift
 fast_args=()
 use_q4k=0
+use_agent=0
 while (( $# )); do
     case $1 in
         --q4-k) use_q4k=1; shift ;;
+        --agent) use_agent=1; shift ;;
         --parallel)
             [[ ${2:-} == 4 ]] || usage
             fast_args+=(--parallel 4)
@@ -24,6 +26,10 @@ while (( $# )); do
         *) usage ;;
     esac
 done
+if (( use_agent )); then
+    [[ $gpu == 2 && $use_q4k == 0 && ${#fast_args[@]} == 0 ]] || usage
+    fast_args+=(--agent)
+fi
 case ${FAST_MODE:-serve} in serve|config) ;; *) exit 64;; esac
 export FAST_CONFIG_PATH=$root/enpitsu_config.py
 export FAST_RESULTS=${FAST_RESULTS:-$HOME/work/results/qwen4-loop22/serve}

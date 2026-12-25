@@ -15,12 +15,19 @@ def main() -> None:
     if key not in presets['cells']:
         raise SystemExit(f'未登録の本番プリセット: {gpu} GPU / {ctx} tokens')
     chosen = presets['cells'][key]
-    subprocess.run([sys.executable, '-B', str(root / 'fast_config.py'), *sys.argv[1:]], check=True)
+    iq4_ple = profile.with_name('enpitsu-iq4xs-00002-of-00002.gguf')
+    iq4_xs = iq4_ple.is_file()
+    cli_args = sys.argv[5:]
+    agent = cli_args == ['--agent']
+    if agent:
+        if gpu != '2' or ctx not in ('32768', '131072') or not iq4_xs:
+            raise SystemExit(f'--agent は 2GPU・IQ4_XS の 32K / 128K に対応: {gpu} GPU / {ctx} tokens')
+        cli_args = ['--parallel', '4', '--cache', 'ram']
+    subprocess.run([sys.executable, '-B', str(root / 'fast_config.py'), *sys.argv[1:5], *cli_args], check=True)
     output = state / 'config.json'
     cfg = json.loads(output.read_text())
     args = dict(zip(cfg['args'][::2], cfg['args'][1::2], strict=True))
-    iq4_ple = profile.with_name('enpitsu-iq4xs-00002-of-00002.gguf')
-    if iq4_ple.is_file():
+    if iq4_xs:
         args['--ple-gguf'] = '/models/' + iq4_ple.name
         if gpu == '2' and cfg['parallel'] == 1:
             chosen = {**chosen, **presets['iq4_xs_single'].get(key, {})}
@@ -43,6 +50,8 @@ def main() -> None:
         del args['--mtp-draft-vocab']
         cfg['drafting'] = 'off'
     args.update({'--' + key: str(value) for key, value in chosen.get('args', {}).items()})
+    if agent:
+        args['--conversation-cache-slots'] = '4'
     if cfg['parallel'] == 4:
         # スロット用のVRAMを先に確保し、残容量の範囲でexpertを配置する
         args['--expert-cache'] = 'auto'
@@ -54,7 +63,7 @@ def main() -> None:
     cfg['env'].update(chosen.get('env', {}))
     cfg['sampling'].update(presets['sampling'])
     cfg['model_name'] = 'qwen4-35b-a3b-enpitsu-ja-v2.1'
-    if iq4_ple.is_file():
+    if iq4_xs:
         cfg['model_name'] += '-iq4-xs'
     output.write_text(json.dumps(cfg, indent=2) + '\n')
 
