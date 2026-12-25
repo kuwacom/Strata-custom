@@ -8882,6 +8882,9 @@ int main(int argc, char** argv) {
                                      "need about %.2f GiB: this start runs without the draft layer (decode is slower; STRATA_MTP_KEEP=1 keeps it)\n",
                              card.c_str(), (double) free_now / 1073741824.0, (double) layer_b / 1073741824.0, (double) head_b / 1073741824.0, (double) need / 1073741824.0);
                 o.mtp.clear();
+                // ドラフターを作らないため、後段のスロット初期化でも参照させない
+                batch_mtp = false;
+                piped_mtp = false;
             }
         }
         // DFlash2 alone (--draft-fallback none, what Auto passes) on a stage that cannot hold it: no drafter, said in one line, instead of a start that ends
