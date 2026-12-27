@@ -8,7 +8,7 @@
     "1/4096": {
       "model": "X3",
       "model_dir": "X3-IQ4_XS",
-      "image": "strata:qwen4-enpitsu-sm86",
+      "image": "strata:qwen4-enpitsu-sync",
       "args": {
         "vram-reserve-mib": 510
       },
@@ -22,7 +22,7 @@
     "1/32768": {
       "model": "X3",
       "model_dir": "X3-IQ4_XS",
-      "image": "strata:qwen4-enpitsu-sm86",
+      "image": "strata:qwen4-enpitsu-sync",
       "args": {
         "vram-reserve-mib": 512
       },
@@ -36,7 +36,7 @@
     "1/131072": {
       "model": "X3",
       "model_dir": "X3-IQ4_XS",
-      "image": "strata:qwen4-enpitsu-sm86",
+      "image": "strata:qwen4-enpitsu-sync",
       "args": {
         "vram-reserve-mib": 512
       },
@@ -50,7 +50,7 @@
     "1/262144": {
       "model": "X3",
       "model_dir": "X3-IQ4_XS",
-      "image": "strata:qwen4-enpitsu-sm86",
+      "image": "strata:qwen4-enpitsu-sync",
       "args": {
         "vram-reserve-mib": 512
       },
@@ -64,7 +64,7 @@
     "1/524288": {
       "model": "X3",
       "model_dir": "X3-IQ4_XS",
-      "image": "strata:qwen4-enpitsu-sm86",
+      "image": "strata:qwen4-enpitsu-sync",
       "args": {
         "vram-reserve-mib": 512
       },
@@ -78,7 +78,7 @@
     "1/1048576": {
       "model": "X3",
       "model_dir": "X3-IQ4_XS",
-      "image": "strata:qwen4-enpitsu-sm86",
+      "image": "strata:qwen4-enpitsu-sync",
       "args": {
         "vram-reserve-mib": 512
       },
@@ -92,7 +92,7 @@
     "2/4096": {
       "model": "X3",
       "model_dir": "X3-IQ4_XS",
-      "image": "strata:qwen4-enpitsu-sm86",
+      "image": "strata:qwen4-enpitsu-sync",
       "args": {
         "vram-reserve-mib": 512
       },
@@ -108,7 +108,7 @@
     "2/32768": {
       "model": "X3",
       "model_dir": "X3-IQ4_XS",
-      "image": "strata:qwen4-enpitsu-kq-sm86",
+      "image": "strata:qwen4-enpitsu-sync",
       "split": 21,
       "cache": [
         4417,
@@ -127,7 +127,7 @@
     "2/131072": {
       "model": "X3",
       "model_dir": "X3-IQ4_XS",
-      "image": "strata:qwen4-enpitsu-sm86",
+      "image": "strata:qwen4-enpitsu-sync",
       "args": {
         "vram-reserve-mib": 512
       },
@@ -143,7 +143,7 @@
     "2/262144": {
       "model": "X3",
       "model_dir": "X3-IQ4_XS",
-      "image": "strata:qwen4-enpitsu-sm86",
+      "image": "strata:qwen4-enpitsu-sync",
       "args": {
         "vram-reserve-mib": 512
       },
@@ -159,7 +159,7 @@
     "2/524288": {
       "model": "X3",
       "model_dir": "X3-IQ4_XS",
-      "image": "strata:qwen4-enpitsu-sm86",
+      "image": "strata:qwen4-enpitsu-sync",
       "args": {
         "vram-reserve-mib": 512
       },
@@ -175,7 +175,7 @@
     "2/1048576": {
       "model": "X3",
       "model_dir": "X3-IQ4_XS",
-      "image": "strata:qwen4-enpitsu-sm86",
+      "image": "strata:qwen4-enpitsu-sync",
       "args": {
         "vram-reserve-mib": 512
       },

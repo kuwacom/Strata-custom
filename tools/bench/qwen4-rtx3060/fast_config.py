@@ -43,7 +43,7 @@ def main():
     parser.add_argument('--trace', action='store_true')
     parser.add_argument('--two-tier', action='store_true')
     parser.add_argument('--cache', choices=('off', 'ram', 'ssd'), default='off')
-    parser.add_argument('--engine', default='/opt/strata/components/shapes/q4_lite/engine/0.1.78-linux-x86_64-cuda-cuda13/strata')
+    parser.add_argument('--engine', default='/opt/strata/components/shapes/q4_lite/engine/0.1.96-linux-x86_64-cuda-cuda13/strata')
     opt = parser.parse_args()
     with Path(__file__).with_name('fast-presets.tsv').open() as handle:
         rows = csv.DictReader(handle, delimiter='\t')
@@ -88,8 +88,12 @@ def main():
         args.update({'conversation-spill-dir': '/cell/spill', 'conversation-spill-mib': 4096})
 
     env = {'STRATA_SELECT_TWO_PASS': preset['two_pass'], 'STRATA_KV_PREFETCH': preset['kv_prefetch'],
-           'STRATA_TP_TOPK': preset['tp_topk'], 'STRATA_SPEC_COUPLED': '0', 'STRATA_SPEC_GUMBEL': '0', 'STRATA_SPEC_PROB': '0',
+           'STRATA_SELECT_F16_EXACT': preset['f16_exact'], 'STRATA_SPEC_COUPLED': '0', 'STRATA_SPEC_GUMBEL': '0', 'STRATA_SPEC_PROB': '0',
            'STRATA_SPEC_MIN_TEMP': '0', 'STRATA_SPEC_DEPTH': '1'}
+    # upstream が sm_86 の既定で有効にする未評価の高速化 (丸めが変わるものを含む) を止め、検証済みの経路に固定する
+    env.update(dict.fromkeys((
+        'STRATA_RTX30_Q4', 'STRATA_KQP_CUDA', 'STRATA_HC_BF16TC', 'STRATA_K256_CPASYNC', 'STRATA_PA_I8_TR',
+        'STRATA_DQ_FAST', 'STRATA_Q8_V70', 'STRATA_MMVQ_IL_86Q', 'STRATA_ATTN_PF', 'STRATA_UC_SWZ'), '0'))
     if opt.gpu == 1 and opt.ctx == 262144:
         env['STRATA_L3_PF'] = '0'
     if draft_sampling in ('coupled', 'gumbel'):

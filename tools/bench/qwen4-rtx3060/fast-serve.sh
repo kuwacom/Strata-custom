@@ -12,7 +12,7 @@ case $ctx in
     256k|256K) ctx=262144 ;; 512k|512K) ctx=524288 ;; 1m|1M) ctx=1048576 ;;
 esac
 mode=${FAST_MODE:-serve}
-image=${FAST_IMAGE:-strata:qwen4-main3-sm86}
+image=${FAST_IMAGE:-strata:qwen4-enpitsu-sync}
 models=${FAST_MODEL_DIR:-$HOME/models/qwen4-35b-a3b-iq4xs}
 draft=${FAST_DRAFT_DIR:-$HOME/models/qwen4-35b-a3b}
 if [[ $mode == serve ]]; then
