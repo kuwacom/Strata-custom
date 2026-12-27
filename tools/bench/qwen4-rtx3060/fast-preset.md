@@ -1,10 +1,10 @@
 # Qwen4 fast プリセット
 
-`r02gpu02` の Qwen4-35B-A3B UD-IQ4_XS、公式 `mtp-rt` と同梱 `draft_vocab.bin`、int8 KV、単一スロット、`strata:qwen4-main3-sm86`（エンジン基点 `7a9d153f4`）。API 既定は温度 0.8 / `top_p=0.95` / thinking on。`--spec` は verify 窓幅の上限で、MTP の追加草案は最大 `K-1`。
+RTX 3060 12 GiB x2 向けの Qwen4-35B-A3B UD-IQ4_XS、公式 `mtp-rt` と同梱 `draft_vocab.bin`、int8 KV、単一スロット、`strata:qwen4-main3-sm86`（エンジン基点 `7a9d153f4`）。API 既定は温度 0.8 / `top_p=0.95` / thinking on。`--spec` は verify 窓幅の上限で、MTP の追加草案は最大 `K-1`。
 
 `fast-presets.tsv` は 4K / 32K / 128K / 256K / 512K / 1M と GPU 数ごとの固定設定。loop14 の固定 expert 枠を基本とし、loop12 に従って 1GPU 256K は 2234 枠、1GPU 4K は VRAM 予約を 510 MiB とし、2GPU 1M は 22/18 分割を維持する。256K 以上の二段階 QSA では確定 top-k の候補を再利用し、2GPU RAM プリセットの 512K / 1M では KV を先読みする。KV `0` は全セルを VRAM に置く。
 
-1GPU は PCI `02:00.0`、2GPU は `02:00.0` -> `03:00.0`。2GPU の `--expert-cache` は CUDA0 にしか効かないので、既存の順位を維持して各段の候補数を切った STRP v1 ファイルを生成する。予定枠が確保されなかった計測セルは除外する。`--pcie-frac` は両段共通で明示し、自動プローブによる変更を止める。prefill、KV 常駐枠、層分割、VRAM 余裕は表の値を使う。
+1GPU はカード 0、2GPU は PCI バス順で 0 -> 1 (`FAST_GPU_DEVICES` で変更)。2GPU の `--expert-cache` は CUDA0 にしか効かないので、既存の順位を維持して各段の候補数を切った STRP v1 ファイルを生成する。予定枠が確保されなかった計測セルは除外する。`--pcie-frac` は両段共通で明示し、自動プローブによる変更を止める。prefill、KV 常駐枠、層分割、VRAM 余裕は表の値を使う。
 
 ```bash
 ~/work/bin/strata-qwen4-fast-1gpu 32k

@@ -1,0 +1,43 @@
+# Qwen4-35B-A3B の RTX 3060 向け調整済み構成
+#
+#   cp .env.example .env        # MODEL_ROOT などを編集
+#   docker compose up -d
+#   docker compose logs -f
+services:
+  strata:
+    image: ${STRATA_IMAGE:-ghcr.io/kuwacom/strata-custom:perf-rtx3060-qwen4-enpitsu}
+    container_name: strata
+    restart: unless-stopped
+    ports:
+      - "${STRATA_BIND:-127.0.0.1}:${STRATA_PORT:-8080}:8080"      # 127.0.0.1 = this computer only. 0.0.0.0 = your network: keep the API key then.
+    environment:
+      MODEL_ROOT: ${MODEL_ROOT:?set MODEL_ROOT in .env}
+      MODEL: ${MODEL:-enpitsu-iq4xs}         # enpitsu-iq4xs, enpitsu-q4k, main3
+      CONTEXT: ${CONTEXT:-32k}               # 4k, 32k, 128k, 256k, 512k, 1m
+      AGENT: ${AGENT:-off}                   # on: 2 GPUs, enpitsu-iq4xs, 32k / 128k only
+      PARALLEL: ${PARALLEL:-}                # empty: 1
+      GPUS: ${GPUS:-0,1}
+      API_KEY: ${API_KEY:-}                  # empty: made on the first start; docker compose exec strata cat /data/state/api-key
+      CUDA_DEVICE_ORDER: PCI_BUS_ID
+    volumes:
+      - strata-data:/data                    # the key and the generated run config
+      # same path inside and outside: the model folders hold absolute symlinks
+      - ${MODEL_ROOT}:${MODEL_ROOT}:ro
+      # main3 only: the draft layer may itself be a link to a folder outside MODEL_ROOT
+      - ${MAIN3_MTP_DIR:-${MODEL_ROOT}/qwen4-35b-a3b/mtp-rt}:/main3-draft/mtp-rt:ro
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    ulimits:
+      memlock: { soft: -1, hard: -1 }        # the engine pins tens of GB of RAM
+    shm_size: 2gb
+    stop_grace_period: 2m                    # the model drains and unloads on docker stop
+    logging:
+      driver: local
+      options: { max-size: "10m", max-file: "3", compress: "false" }
+volumes:
+  strata-data:

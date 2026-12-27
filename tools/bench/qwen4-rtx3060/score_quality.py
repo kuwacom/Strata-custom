@@ -16,7 +16,7 @@ def main():
     cache = {}
     regressions = {}
     print('## 実回答の品質\n')
-    print('r02 の移植時に使用した r01 比較用 smoke ケースと採点器を使用。温度 0。Qwen4 の token replay/KL は未比較。\n')
+    print('移植時に使用した比較用 smoke ケースと採点器を使用。温度 0。Qwen4 の token replay/KL は未比較。\n')
     print('| GPU | ケース | upstream | tuned | 出力の完全一致 |')
     print('|---:|---|---|---|---|')
     for gpu in (1, 2):

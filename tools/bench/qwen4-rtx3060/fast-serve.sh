@@ -61,11 +61,11 @@ date -u -Is > "$state/started.txt"
 options=(--no-healthcheck --user "$(id -u):$(id -g)" --ulimit memlock=-1:-1 --shm-size 2g
     --stop-timeout 30 --log-driver local --log-opt max-size=2m --log-opt max-file=1 --log-opt compress=false
     -v "$state:/cell" -v "$state:/data" -v "$models:/models:ro" -v "$draft:/draft-root:ro")
-# 物理 GPU を UUID で固定し、CUDA の可視順を PCI バス順に揃える
-gpus=GPU-34f93166-71f7-25ff-a422-ffe6cabb2f3c
-[[ $gpu != 2 ]] || gpus='"device=GPU-34f93166-71f7-25ff-a422-ffe6cabb2f3c,GPU-965b78a4-5b7d-96e8-f6f7-5291a6b3e58a"'
-[[ $gpu != 1 ]] || gpus="device=$gpus"
-options+=(--gpus "$gpus" -e CUDA_DEVICE_ORDER=PCI_BUS_ID)
+# 物理 GPU を固定し、CUDA の可視順を PCI バス順に揃える
+# 別のカードを使う場合は FAST_GPU_DEVICES に番号か UUID をカンマ区切りで指定
+devices=0
+[[ $gpu != 2 ]] || devices=0,1
+options+=(--gpus "\"device=${FAST_GPU_DEVICES:-$devices}\"" -e CUDA_DEVICE_ORDER=PCI_BUS_ID)
 host=127.0.0.1
 port=8080
 if [[ $mode == serve ]]; then
