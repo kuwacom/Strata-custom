@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <functional>
 #include <numeric>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -55,12 +56,14 @@ struct KvLazy {
     int drop_errno = 0;                                  // last shrink's remap errno (0 = all dropped cleanly)
     uint8_t* base = nullptr;                             // owning mmap base (layer.cpp teardown)
     size_t alloc_bytes = 0;                              // owning mmap byte length (layer.cpp teardown)
+    bool unpin_failed = false;                           // a range may still be registered: never pin, remap or unmap again
 };
 
 /// Registers [p, p + n) for the GPU (and notes it for split async copies); false means nothing remained registered.
 using KvLazyPin = std::function<bool(uint8_t* p, uint64_t n)>;
-/// Unregisters [p, p + n), which one KvLazyPin call registered whole (and forgets its range note).
-using KvLazyUnpin = std::function<void(uint8_t* p, uint64_t n)>;
+/// Unregisters [p, p + n), which one KvLazyPin call registered whole (and forgets its range note).  false: the driver
+/// refused, so the range may still be registered; its pages must not be remapped and the caller has to stop.
+using KvLazyUnpin = std::function<bool(uint8_t* p, uint64_t n)>;
 
 /// Cells currently covered by pinned host registrations.
 inline int64_t kv_lazy_pinned_cells(const KvLazy& l) {
@@ -104,11 +107,19 @@ inline uint64_t kv_lazy_reg_bytes(const KvLazy& l, uint64_t per_block, int64_t b
     return (raw + pg - 1) / pg * pg;
 }
 
+/// Bytes that pinning the copy up to `cells` adds to what is pinned.
+inline uint64_t kv_lazy_grow_bytes(const KvLazy& l, int64_t cells, uint64_t page_bytes = kv_lazy_page_size()) {
+    const int64_t want = kv_lazy_blocks(l, cells, page_bytes);
+    uint64_t n = 0;
+    for (const auto& a : l.arrays) n += kv_lazy_reg_bytes(l, a.second, l.done, want, page_bytes);
+    return n;
+}
+
 /// Pins the copy up to `cells` (whole steps): one registration per array for [done, want).
 /// On failure, rolls back every registration made during this call and leaves `done` unchanged.
 inline bool kv_lazy_pin(KvLazy& l, int64_t cells, const KvLazyPin& pin, const KvLazyUnpin& unpin,
                         uint64_t page_bytes = kv_lazy_page_size()) {
-    if (l.arrays.empty() || l.pages <= 0 || l.page_cells <= 0) return false;
+    if (l.arrays.empty() || l.pages <= 0 || l.page_cells <= 0 || l.unpin_failed) return false;
     const int64_t want = kv_lazy_blocks(l, cells, page_bytes);
     if (want <= l.done) return true;
     for (size_t i = 0; i < l.arrays.size(); ++i) {
@@ -117,7 +128,7 @@ inline bool kv_lazy_pin(KvLazy& l, int64_t cells, const KvLazyPin& pin, const Kv
         if (pin(a.first + static_cast<uint64_t>(l.done) * a.second, len)) continue;
         for (size_t j = 0; j < i; ++j) {
             const uint64_t rlen = kv_lazy_reg_bytes(l, l.arrays[j].second, l.done, want, page_bytes);
-            unpin(l.arrays[j].first + static_cast<uint64_t>(l.done) * l.arrays[j].second, rlen);
+            if (!unpin(l.arrays[j].first + static_cast<uint64_t>(l.done) * l.arrays[j].second, rlen)) l.unpin_failed = true;
         }
         return false;
     }
@@ -174,34 +185,40 @@ inline int kv_lazy_drop(const KvLazy& l, int64_t b, int64_t e, uint64_t page_byt
 ///   - pages in [keep, was) are remapped afresh (result stored in `l.drop_errno`).
 /// Call only when every device that can read/write the copy is synchronized and quiet.
 /// Returns blocks reclaimed (>= 0), or -1 if re-registering [b, keep) failed (in which case `l.done` is rolled back
-/// to `b`, only [keep, was) is dropped so [b, keep) bytes remain intact, and the caller must abort cleanly).
+/// to `b`, only [keep, was) is dropped so [b, keep) bytes remain intact, and the caller must abort cleanly) or an
+/// unregistration was refused (`l.unpin_failed`: nothing is remapped, and the caller must abort as well).
 inline int64_t kv_lazy_shrink(KvLazy& l, int64_t cells, const KvLazyPin& pin, const KvLazyUnpin& unpin,
                               uint64_t page_bytes = kv_lazy_page_size()) {
     const int64_t keep = kv_lazy_keep(l, cells, page_bytes), was = l.done;
     l.drop_errno = 0;
+    if (l.unpin_failed) return -1;
     if (keep >= was) return 0;
     auto start = [&] { return l.ends.size() > 1 ? l.ends[l.ends.size() - 2] : static_cast<int64_t>(0); };
     auto unpin_all = [&](int64_t b, int64_t e) {
         for (const auto& a : l.arrays)
-            unpin(a.first + static_cast<uint64_t>(b) * a.second, kv_lazy_reg_bytes(l, a.second, b, e, page_bytes));
+            if (!unpin(a.first + static_cast<uint64_t>(b) * a.second, kv_lazy_reg_bytes(l, a.second, b, e, page_bytes)))
+                return !(l.unpin_failed = true);
+        return true;
     };
     while (!l.ends.empty() && start() >= keep) {
-        unpin_all(start(), l.ends.back());
+        if (!unpin_all(start(), l.ends.back())) return -1;
         l.ends.pop_back();
+        l.done = l.ends.empty() ? 0 : l.ends.back();
     }
     if (!l.ends.empty() && l.ends.back() > keep) {
         const int64_t b = start();
-        unpin_all(b, l.ends.back());
+        if (!unpin_all(b, l.ends.back())) return -1;
         for (size_t i = 0; i < l.arrays.size(); ++i) {
             const auto& a = l.arrays[i];
             const uint64_t len = kv_lazy_reg_bytes(l, a.second, b, keep, page_bytes);
             if (pin(a.first + static_cast<uint64_t>(b) * a.second, len)) continue;
             for (size_t j = 0; j < i; ++j) {
                 const uint64_t rlen = kv_lazy_reg_bytes(l, l.arrays[j].second, b, keep, page_bytes);
-                unpin(l.arrays[j].first + static_cast<uint64_t>(b) * l.arrays[j].second, rlen);
+                if (!unpin(l.arrays[j].first + static_cast<uint64_t>(b) * l.arrays[j].second, rlen)) l.unpin_failed = true;
             }
             l.ends.pop_back();
             l.done = b;
+            if (l.unpin_failed) return -1;
             l.drop_errno = kv_lazy_drop(l, keep, was, page_bytes);
             return -1;
         }
@@ -212,16 +229,87 @@ inline int64_t kv_lazy_shrink(KvLazy& l, int64_t cells, const KvLazyPin& pin, co
     return was - keep;
 }
 
-/// Unregisters every active range in `l` (used on session teardown or init rollback).
-inline void kv_lazy_unpin_all(KvLazy& l, const KvLazyUnpin& unpin, uint64_t page_bytes = kv_lazy_page_size()) {
+/// The largest registration kv_lazy_pin_group makes: kv_lazy_drop_tail gives back whole registrations only, so this is
+/// also how finely a long conversation's RAM comes back.
+constexpr int64_t kKvLazyChunkCells = 65536;
+
+/// Unregisters the registrations that start at or past block `keep` and remaps their pages afresh.  A registration that
+/// spans `keep` stays whole, so nothing is pinned again.  Same quiet-device rule as kv_lazy_shrink.  Returns the blocks
+/// reclaimed, or -1 when an unregistration was refused: that registration stays on record, nothing is remapped.
+inline int64_t kv_lazy_drop_tail(KvLazy& l, int64_t keep, const KvLazyUnpin& unpin,
+                                 uint64_t page_bytes = kv_lazy_page_size()) {
+    const int64_t was = l.done;
+    l.drop_errno = 0;
+    if (l.unpin_failed) return -1;
+    while (!l.ends.empty()) {
+        const int64_t b = l.ends.size() > 1 ? l.ends[l.ends.size() - 2] : 0;
+        if (b < keep) break;
+        for (const auto& a : l.arrays)
+            if (!unpin(a.first + static_cast<uint64_t>(b) * a.second,
+                       kv_lazy_reg_bytes(l, a.second, b, l.ends.back(), page_bytes))) {
+                l.unpin_failed = true;
+                return -1;
+            }
+        l.ends.pop_back();
+        l.done = b;
+    }
+    if (l.done < was) l.drop_errno = kv_lazy_drop(l, l.done, was, page_bytes);
+    return was - l.done;
+}
+
+/// Pins every copy of one session up to `cells`, or none of them: a refused registration undoes this call's in all.
+/// A refusal while undoing leaves `unpin_failed` set in that copy, and the undo ends there.
+inline bool kv_lazy_pin_group(const std::vector<KvLazy*>& group, int64_t cells, const KvLazyPin& pin,
+                              const KvLazyUnpin& unpin, uint64_t page_bytes = kv_lazy_page_size()) {
+    std::vector<int64_t> was;
+    was.reserve(group.size());
+    for (const KvLazy* l : group) was.push_back(l->done);
+    for (KvLazy* l : group) {
+        const int64_t want = kv_lazy_blocks(*l, cells, page_bytes);
+        while (l->done < want) {
+            const int64_t next = (std::min)(cells, l->done * l->page_cells + kKvLazyChunkCells);
+            if (kv_lazy_pin(*l, next, pin, unpin, page_bytes)) continue;
+            if (l->unpin_failed) return false;
+            for (size_t i = 0; i < group.size(); ++i)
+                if (kv_lazy_drop_tail(*group[i], was[i], unpin, page_bytes) < 0) return false;
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Which idle conversations to drop for `need` bytes: `gains` are what each gives back, the first to go first.  nullopt:
+/// all of them are not enough, so none should go.  None is named that the rest can do without (the later ones stay).
+inline std::optional<std::vector<size_t>> kv_lazy_victims(const std::vector<uint64_t>& gains, uint64_t need) {
+    std::vector<size_t> out;
+    uint64_t sum = 0;
+    for (size_t i = 0; i < gains.size() && sum < need; ++i)
+        if (gains[i] > 0) { out.push_back(i); sum += gains[i]; }
+    if (sum < need) return std::nullopt;
+    for (size_t k = out.size(); k-- > 0;)
+        if (sum - gains[out[k]] >= need) {
+            sum -= gains[out[k]];
+            out.erase(out.begin() + static_cast<std::ptrdiff_t>(k));
+        }
+    return out;
+}
+
+/// Unregisters every active range in `l` (used on session teardown or init rollback).  false: one was refused; the
+/// ranges stay on record and the mapping must be kept.
+inline bool kv_lazy_unpin_all(KvLazy& l, const KvLazyUnpin& unpin, uint64_t page_bytes = kv_lazy_page_size()) {
+    if (l.unpin_failed) return false;
     int64_t prev = 0;
     for (const int64_t e : l.ends) {
         for (const auto& a : l.arrays)
-            unpin(a.first + static_cast<uint64_t>(prev) * a.second, kv_lazy_reg_bytes(l, a.second, prev, e, page_bytes));
+            if (!unpin(a.first + static_cast<uint64_t>(prev) * a.second, kv_lazy_reg_bytes(l, a.second, prev, e, page_bytes))) {
+                l.unpin_failed = true;
+                return false;
+            }
         prev = e;
     }
     l.ends.clear();
     l.done = 0;
+    return true;
 }
 
 }  // namespace strata::core

@@ -1,7 +1,8 @@
 // On-disk persistence of a conversation's state (SavedConversation): one file holding the running state, the
 // checkpoints the caller passes (the engine passes only the deepest one), every QSA layer's authoritative K/V and
 // the draft layer's K/V.  Pure host code: no CUDA.  Format v1 and the fail-closed read order are in
-// docs/DETAILS.md (Session files).
+// docs/DETAILS.md (Session files).  Format v2 (--conversation-spill-split) uses the same envelope and frames one v1
+// payload per layer-split stage; its codec is adapted from PR #12190 (beforetheflood, aab05fae8, MIT).
 //
 // Format v1 is little-endian, with fixed-width integers and IEEE-754 floats; a big-endian build is refused at
 // compile time.  The hashes detect accidental corruption; they do not authenticate a file: restore trusted files only.
@@ -24,6 +25,8 @@ namespace strata::core {
 // saved bytes mean.  A read with any other identity is refused before the payload is parsed.
 struct SessionFileIdentity {
     uint64_t model = 0, config = 0;
+    // format v2 only: each stage's backend and device architecture, the first stage's first
+    std::vector<std::string> stage_arch{};
 };
 
 // Non-cryptographic 64-bit hash with xxHash64-style rounds (NOT the standard XXH64 stream): corruption and identity
@@ -134,6 +137,8 @@ struct SessionStatus {
     bool published = false;
     // write (POSIX): this filesystem cannot flush a folder (fsync EINVAL); the save succeeded without that flush
     bool dir_flush_unsupported = false;
+    // read: `limits.cancel` gave it up.  It says nothing about the file, which may be read again
+    bool cancelled = false;
 };
 
 // Progress of a file transfer: (bytes done, bytes in the file).  A write reports once when its temporary file is
@@ -155,12 +160,16 @@ struct SessionWriteOptions {
     // the free-space PREFLIGHT: refused when the disk has less than the new file plus this many bytes free before the
     // write starts.  Not a reservation: other writers can take the space afterwards.
     uint64_t min_free_bytes = 0;
+    bool hold_free_bytes = false;   // also check `min_free_bytes` before every block: another writer may take the space
+    std::function<bool()> cancel;   // asked before every block: true gives the write up (an error; nothing is published)
     bool durable = true;            // flush the file before the rename and (POSIX) the folder after it
     SessionProgress progress;
     // "flush" (the file's flush, `bytes` = the file) and "publish" (rename and folder flush), before each starts
     SessionPhase phase;
-    // tests: return an errno value to make a step fail ("write", "file_flush", "rename", "dir_flush"), 0 to go on
+    // tests: return an errno value to make a step fail ("write", "file_flush", "rename", "dir_flush"; with
+    // hold_free_bytes "reserve", asked before every block), 0 to go on
     std::function<int(const char* step)> fault;
+    std::function<uint64_t()> free_bytes;   // tests: the disk's free space instead of the filesystem's
 };
 
 // Writes a temporary file beside `path` (a unique hidden name, created exclusively: never an existing file or link;
@@ -212,6 +221,8 @@ bool session_save_checkpoints(const std::vector<ConversationCheckpoint>& chain, 
                               const std::function<bool(uint64_t need_bytes, std::string& why)>& admit,
                               std::vector<ConversationCheckpoint>& out, std::string& why);
 
+inline constexpr size_t kMaxSessionStages = 64;   // the first stage included
+
 // What a read checks before it allocates.  Every count is checked against the bytes left in the payload and against
 // these limits BEFORE its array is allocated; the defaults accept whatever the payload can hold.  The engine sets all
 // of them from its runtime (conversation_session_read_limits), and then the file size is bounded too.
@@ -232,6 +243,10 @@ struct SessionReadLimits {
     // parse holds at its peak (session_read_peak_bytes); false refuses the file.  Not a reservation.
     std::function<bool(uint64_t need_bytes, std::string& why)> admit;
     SessionProgress progress;
+    std::function<bool()> cancel;   // asked before every block: true gives the read up (`status->cancelled`)
+    // format v2: the later stages' limits (the first stage uses *this).  Empty: only v1 is read; otherwise only v2
+    // with exactly these stages.
+    std::vector<SessionReadLimits> stage_limits;
 };
 // The largest file these limits admit (UINT64_MAX when one of them is open); session_file_read applies it.
 uint64_t session_read_max_file_bytes(const SessionReadLimits& limits);

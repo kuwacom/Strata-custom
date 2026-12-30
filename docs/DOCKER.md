@@ -161,6 +161,10 @@ screens; leave out what you do not care about.
 The route tail skip (skipping rarely used parts of the model) is off in the container, as everywhere. `STRATA_SET="STRATA_ROUTE_TAIL_SKIP=7"` turns it on;
 the numbers for both choices are in [DETAILS.md](DETAILS.md#route-tail-skip-strata_route_tail_skip-off-by-default-since-0217).
 
+`STRATA_PROMPT_ENCODER_MIB` limits the size of the prompts the server keeps for the next turn (MiB, approximate; default: no limit). The server reads
+it from the container's environment, so it is not part of `STRATA_SET` or the saved preset
+([DETAILS.md](DETAILS.md#less-pinned-ram-and-an-ssd-tier-on-a-layer-split-opt-in)).
+
 Your choices are saved as a preset in the volume. Start again with no settings and the saved preset is used; start with
 settings and they replace the saved ones (tuning results are kept). To change one thing, recreate the container with the new
 variable; the model and tuning stay in `/data`. Anything else: `docker exec strata strata launch --help`, or

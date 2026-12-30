@@ -22,6 +22,7 @@
 #include "strata/core/conversation_file.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
@@ -383,21 +384,57 @@ public:
         const size_t i = index_locked(serial);
         return i == SIZE_MAX ? std::nullopt : std::optional<Entry>(entries_[i]);
     }
+    /// The use clock (put's `keep_after`): every entry written or read later is newer.
+    uint64_t clock() const { std::lock_guard<std::mutex> lk(mu_); return tick_; }
+    /// An own entry holds these tokens (or a continuation of them), with the same pictures and steering.
+    bool holds(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs, bool cvec,
+               uint64_t loop_key = 0) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const auto& e : entries_) {
+#ifdef STRATA_WITH_LOOP
+            if (e.loop_key != loop_key) continue;
+#else
+            (void) loop_key;
+#endif
+            if (!e.peer && e.cvec == cvec && conversation_covers(e.live, ids, imgs)) return true;
+        }
+        return false;
+    }
+    /// The size of an entry's index file, rounded up.
+    static uint64_t index_bytes(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs,
+                                const std::vector<ConversationCheckpoint>& checks) {
+        auto one = [](size_t tokens, size_t images) {
+            return (uint64_t) tokens * sizeof(int32_t) + (uint64_t) images * sizeof(ConversationImageKey) + 16;
+        };
+        uint64_t n = 4096 + one(ids.size(), imgs.size());
+        for (const auto& c : checks) n += one(c.ids.size(), c.imgs.size());
+        return n;
+    }
+    /// The RAM a put() takes beside the image: the write buffer, the index as it is serialized (a growing string: twice its
+    /// size) and the listed entry's own copy of it.
+    static uint64_t put_ram_bytes(uint64_t index) { return (uint64_t(17) << 20) + 3 * index; }
     std::filesystem::path dir() const { std::lock_guard<std::mutex> lk(mu_); return ns_.dir(); }
 
     /// Writes `image` as an entry (its serial in `*serial_out`).  False (with `error`) when the tier is off, the image is larger
     /// than the whole tier, or the write failed; nothing of this call is then left on the disk.  The file is written outside the
     /// lock, under a budget reserved for it.
+    /// With write_opts.hold_free_bytes (a layer split) make_room_locked decides what may go for it: an older copy of the same
+    /// conversation stays until this one is published.  `keep_after`: entries used after that clock() are not evicted for it.
     bool put(const SavedConversation& image, const SessionFileIdentity& id, std::string& error,
-             uint64_t* serial_out = nullptr, const SessionWriteOptions& write_opts = {}) {
-        const uint64_t need = (uint64_t) image.bytes() + (uint64_t(1) << 20);   // the payload and the file's own tables
+             uint64_t* serial_out = nullptr, const SessionWriteOptions& write_opts = {}, uint64_t keep_after = UINT64_MAX) {
+        const bool hold = write_opts.hold_free_bytes;
+        const uint64_t index = hold ? index_bytes(image.live.ids, image.live.imgs, image.checkpoints) : 0;
+        const uint64_t need = (uint64_t) image.bytes() + (uint64_t(1) << 20) + index;   // the payload and the file's own tables
         uint64_t serial = 0;
         std::filesystem::path f;
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (!enabled_locked()) { error = "the SSD tier is off"; return false; }
             if (need > budget_.cap) { error = "larger than the whole SSD tier"; return false; }
-            while (!budget_.reserve(need)) {
+            if (hold) {
+                if (!make_room_locked(image, need, write_opts, keep_after, error)) return false;
+                budget_.reserved += need;
+            } else while (!budget_.reserve(need)) {
                 size_t victim = SIZE_MAX;   // an entry this one extends goes first (it would go anyway), then the least recently used
                 for (size_t i = 0; i < entries_.size() && victim == SIZE_MAX; ++i)
                     if (superseded_by(entries_[i], image)) victim = i;
@@ -409,7 +446,9 @@ public:
             f = ns_.file_for(serial);
         }
         size_t written = 0;
-        const bool ok = session_file_write(f.string(), image, id, written, error, write_opts);
+        SessionWriteOptions opts = write_opts;
+        if (hold) opts.min_free_bytes += index;   // the index file follows it
+        const bool ok = session_file_write(f.string(), image, id, written, error, opts);
         if (!ok) {
             std::error_code ec;
             std::filesystem::remove(f, ec);
@@ -477,17 +516,20 @@ public:
     /// Reads entry `serial` back into `out` (bounded by `limits`, the identity checked) and removes the entry.  False: `out` is
     /// unchanged and the entry is gone (or was not there).  The file is read outside the lock: the entry leaves the list first.
     /// A persistent tier keeps an entry that was refused only for RAM (`*ram_short`: limits.admit said no, or an allocation
-    /// failed): the file is intact and reads back once RAM allows.
+    /// failed): the file is intact and reads back once RAM allows.  So it does one whose read limits.cancel gave up (`*cancelled`).
     bool take_serial(uint64_t serial, const SessionFileIdentity& id, const SessionReadLimits& limits, SavedConversation& out,
-                     std::string& error, bool* ram_short = nullptr) {
+                     std::string& error, bool* ram_short = nullptr, bool* cancelled = nullptr) {
         if (ram_short) *ram_short = false;
+        if (cancelled) *cancelled = false;
         std::filesystem::path f;
+        std::optional<Entry> listed;
         bool peer = false, keep = false;
         {
             std::lock_guard<std::mutex> lk(mu_);
             const size_t i = index_locked(serial);
             if (i == SIZE_MAX) { error = "no such SSD entry"; return false; }
             f = entries_[i].file;
+            if (!limits.stage_limits.empty()) listed = entries_[i];
             peer = entries_[i].peer;
             keep = peer || ns_.persistent();
             entries_[i].used = ++tick_;
@@ -511,11 +553,17 @@ public:
             error = "not enough RAM to read it";
         }
         const bool short_of_ram = !ok && st.error == SessionError::memory;
+        // the resume point was chosen from the index: a payload of another conversation must not be resumed at it
+        if (ok && listed && !listed_as(*listed, image)) {
+            ok = false;
+            error = "the entry's index does not describe its session file";
+        }
         if (ram_short) *ram_short = short_of_ram;
+        if (cancelled) *cancelled = st.cancelled;
         if (!keep) {
             std::error_code ec;
             std::filesystem::remove(f, ec);
-        } else if (!ok && !short_of_ram) {
+        } else if (!ok && !short_of_ram && !st.cancelled) {
             std::lock_guard<std::mutex> lk(mu_);
             const size_t i = index_locked(serial);
             if (i != SIZE_MAX) {
@@ -901,6 +949,61 @@ private:
         budget_.drop(entries_[i].bytes);
         entries_.erase(entries_.begin() + (std::ptrdiff_t) i);
     }
+    /// Room for `need` bytes under the cap and above the disk's reserve (mu_ held), index files counted.  Entries `image`
+    /// extends are not touched: put() drops them once it is published, so the tier may pass its cap by them until then, but
+    /// never the disk's reserve.  The least recently used others go, and only when that is enough; false: nothing went.
+    bool make_room_locked(const SavedConversation& image, uint64_t need, const SessionWriteOptions& opts, uint64_t keep_after,
+                          std::string& error) {
+        auto on_disk = [](const Entry& e) {
+            std::error_code ec;
+            const uint64_t meta = std::filesystem::file_size(meta_path(e.file), ec);
+            return e.bytes + (ec ? 0 : meta);
+        };
+        uint64_t avail = 0;
+        if (opts.free_bytes) avail = opts.free_bytes();
+        else {
+            std::error_code ec;
+            avail = std::filesystem::space(ns_.dir(), ec).available;
+            if (ec) { error = "the disk's free space cannot be read"; return false; }
+        }
+        uint64_t kept = 0, older = 0, may_go = 0;
+        std::vector<std::pair<uint64_t, uint64_t>> victims;   // use, serial
+        for (const auto& e : entries_) {
+            if (e.peer) continue;
+            const uint64_t n = on_disk(e);
+            if (superseded_by(e, image)) { older += n; continue; }
+            kept += n;
+            if (e.used > keep_after) continue;
+            may_go += n;
+            victims.push_back({e.used, e.serial});
+        }
+        const uint64_t want = need + budget_.reserved, floor = opts.min_free_bytes;
+        const uint64_t over = kept + want > budget_.cap ? kept + want - budget_.cap : 0;
+        const uint64_t shortage = avail < want + floor ? want + floor - avail : 0;
+        const uint64_t free_up = std::max(over, shortage);
+        if (free_up > may_go) {
+            error = "no room in the SSD tier" + std::string(older ? "; the older copy of this conversation stays" : "");
+            return false;
+        }
+        std::sort(victims.begin(), victims.end());
+        uint64_t freed = 0;
+        for (size_t k = 0; k < victims.size() && freed < free_up; ++k) {
+            const size_t i = index_locked(victims[k].second);
+            freed += on_disk(entries_[i]);
+            drop_locked(i);
+        }
+        return true;
+    }
+    static bool listed_as(const Entry& e, const SavedConversation& s) {
+        auto same = [](const ConversationCheckpoint& a, const ConversationCheckpoint& b) {
+            return a.ids == b.ids && a.imgs == b.imgs;
+        };
+#ifdef STRATA_WITH_LOOP
+        if (e.loop_key != s.loop_key) return false;
+#endif
+        return e.cvec == s.cvec && same(e.live, s.live) &&
+               std::equal(e.checkpoints.begin(), e.checkpoints.end(), s.checkpoints.begin(), s.checkpoints.end(), same);
+    }
     static ConversationCheckpoint stub(const ConversationCheckpoint& c) {
         ConversationCheckpoint s;
         s.ids = c.ids;
@@ -942,6 +1045,78 @@ std::pair<int64_t, bool> conversation_image_prefix(const SavedConversation& s, c
         if (n > m.first) m = {n, false};
     }
     return m;
+}
+
+/// STRATA_SPILL_READ_ASYNC: one take_serial() on a thread of its own, so the caller can serve other conversations while the file
+/// is read and checked.  That thread uses the tier (which locks itself) and what this object owns - its own copies of the
+/// identity and the limits, and the image being read.  The RAM decisions before it and the restore after it are the caller's.
+/// `limits.cancel` and `limits.progress` are this object's; a caller's `limits.admit` runs on the thread.
+class SpillReader {
+public:
+    struct Result {
+        bool ok = false, ram_short = false, cancelled = false;   // as take_serial says; ram_short also for a failed allocation
+        double ms = 0;                                           // the read itself
+        std::chrono::steady_clock::time_point ended{};           // when it was over, whenever join() is called
+        std::string error;
+        SavedConversation image;
+    };
+    /// `on_start` runs first on the thread, `on_done` last, once done() is true.  Throws std::system_error when no thread
+    /// can be started: nothing was read.
+    SpillReader(ConversationSpill& tier, uint64_t serial, const SessionFileIdentity& id, const SessionReadLimits& limits,
+                std::function<void()> on_start = {}, std::function<void()> on_done = {})
+        : tier_(tier), serial_(serial), id_(id), limits_(limits), on_start_(std::move(on_start)), on_done_(std::move(on_done)) {
+        limits_.cancel = [this] { return cancel_.load(std::memory_order_acquire); };
+        limits_.progress = [this](uint64_t done, uint64_t) { read_.store(done, std::memory_order_release); };
+        th_ = std::thread([this] { run(); });
+    }
+    SpillReader(const SpillReader&) = delete;
+    SpillReader& operator=(const SpillReader&) = delete;
+    ~SpillReader() { cancel(); if (th_.joinable()) th_.join(); }
+    bool done() const { return done_.load(std::memory_order_acquire); }
+    uint64_t bytes_read() const { return read_.load(std::memory_order_acquire); }
+    /// Gives the read up at its next block (at most 16 MiB); a persistent tier keeps the entry.
+    void cancel() { cancel_.store(true, std::memory_order_release); }
+    /// The result, once the thread has ended: nothing else hands out the image.
+    Result& join() { if (th_.joinable()) th_.join(); return result_; }
+
+private:
+    void run() {
+        const auto t0 = std::chrono::steady_clock::now();
+        try {
+            if (on_start_) on_start_();
+            result_.ok = tier_.take_serial(serial_, id_, limits_, result_.image, result_.error, &result_.ram_short, &result_.cancelled);
+        } catch (...) {   // (take_serial reports what the file does; what leaves it is an allocation)
+            result_.ram_short = true;
+        }
+        result_.ended = std::chrono::steady_clock::now();
+        result_.ms = std::chrono::duration<double, std::milli>(result_.ended - t0).count();
+        done_.store(true, std::memory_order_release);
+        if (on_done_) on_done_();
+    }
+    ConversationSpill& tier_;
+    const uint64_t serial_;
+    const SessionFileIdentity id_;
+    SessionReadLimits limits_;
+    std::function<void()> on_start_, on_done_;
+    std::atomic<bool> cancel_{false}, done_{false};
+    std::atomic<uint64_t> read_{0};
+    Result result_;
+    std::thread th_;   // last: it starts once the members above exist
+};
+
+/// Whether `image`, read beside other work, is still what the match `m` promised this prompt: the entry has not been replaced or
+/// evicted meanwhile, and the image gives the same prefix, for the same pictures and steering.
+template <class Token>
+bool spill_read_current(const ConversationSpill& tier, const ConversationCache::Match& m, const SavedConversation& image,
+                        const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images,
+#ifdef STRATA_WITH_LOOP
+                        bool cvec, uint64_t loop_key = 0) {
+    const auto p = conversation_image_prefix(image, prompt, images, cvec, loop_key);
+#else
+                        bool cvec) {
+    const auto p = conversation_image_prefix(image, prompt, images, cvec);
+#endif
+    return p.first == m.tokens && p.second == m.live && tier.find(m.serial).has_value();
 }
 
 /// P2 step 2c: writes parked conversations to the SSD tier on its own thread, so a request's park does not wait for the disk.

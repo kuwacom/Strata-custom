@@ -602,10 +602,14 @@ class PromptEncoder:
     entry), so a second client does not evict the first.  `encode(..., store=False)` reads the kept prompts without
     writing one (a token count is not a conversation's turn).  The tokenizer needs `encode_marked` and
     `max_special_len`.
+
+    `max_bytes` (0: no limit) also bounds the kept prompts by their approximate size (`entry_bytes`): the oldest
+    go first, and a prompt larger than the whole budget is not kept (the others stay).  An evicted prompt is only
+    encoded in full again; the ids do not change.
     """
 
-    def __init__(self, tok, keep: int = 4):
-        self.tok, self.keep = tok, keep
+    def __init__(self, tok, keep: int = 4, max_bytes: int = 0):
+        self.tok, self.keep, self.max_bytes = tok, keep, max_bytes
         # (text, plain spans, ids, mark ends, mark counts)
         self.entries: list[tuple[str, tuple, list[int], list[int], list[int]]] = []
         self.lock = threading.Lock()
@@ -639,9 +643,29 @@ class PromptEncoder:
         # every rendered prompt starts with the template's header, so sharing a special boundary does not make two
         # prompts one conversation: only the entry whose text is mostly reused is replaced
         old = src if src is not None and 2 * src[3][cut_k] > len(src[0]) else None
+        entry = (text, plain, ids, ends, counts)
+        if self.max_bytes and self.entry_bytes(entry) > self.max_bytes:
+            return ids                                  # not kept, so no copy; the one it continues stays reusable
         with self.lock:
-            self.entries = [(text, plain, ids, ends, counts)] + [e for e in self.entries if e is not old][:self.keep - 1]
+            kept = [entry] + [e for e in self.entries if e is not old][:self.keep - 1]
+            if self.max_bytes:
+                total = 0
+                for n, e in enumerate(kept):
+                    total += self.entry_bytes(e)
+                    if total > self.max_bytes:
+                        del kept[n:]
+                        break
+            self.entries = kept
         return list(ids)
+
+    @staticmethod
+    def entry_bytes(entry) -> int:
+        """Approximate bytes a kept prompt holds, from sizes and lengths alone (no walk over its ids).  The ids'
+        int objects are the vocabulary's, so only the list counts; marks and spans are objects of their own."""
+        text, plain, ids, ends, counts = entry
+        return (sys.getsizeof(text) + sys.getsizeof(ids) + sys.getsizeof(ends) + sys.getsizeof(counts)
+                + (len(ends) + len(counts)) * sys.getsizeof(1 << 20)
+                + sys.getsizeof(plain) + len(plain) * (sys.getsizeof((0, 0)) + 2 * sys.getsizeof(1 << 20)))
 
     def forget(self, ids: list[int]) -> None:
         """The prompt with these ids was refused: it is not kept."""

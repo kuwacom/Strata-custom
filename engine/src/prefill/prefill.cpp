@@ -3814,7 +3814,7 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
         return decline("the token embedding is not gatherable on this path");
     // the cells the drafter's window can still reach
     mtp.note_prefill_tokens(next_tokens, n, cell0);
-    const int64_t r0 = std::max<int64_t>(0, mtp.first_needed() - cell0);
+    const int64_t r0 = std::max<int64_t>(0, mtp.first_built() - cell0);
     if (r0 >= n) {
         if (st.shared_kv && n > 0) {
             if (!mtp.idle(err)) return false;

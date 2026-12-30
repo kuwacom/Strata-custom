@@ -21,6 +21,8 @@ services:
       VISION: ${VISION:-off}
       TUNE: ${TUNE:-skip}
       API_KEY: ${API_KEY:-}
+      STRATA_SET: ${STRATA_SET:-}            # advanced engine settings, space separated KEY=VALUE
+      STRATA_PROMPT_ENCODER_MIB: ${STRATA_PROMPT_ENCODER_MIB:-}   # empty: no size limit on the server's kept prompts
     volumes:
       - strata-data:/data
       # - /srv/gguf/IQ3_XXS:/models:ro

@@ -44530,7 +44530,13 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:983",
+    "docs/DETAILS.md:987",
+    "docs/DETAILS.md:988",
+    "docs/DETAILS.md:989",
+    "docs/DETAILS.md:994"
+   ],
    "first_commit": "83de0012c9",
    "first_date": "2026-12-09",
    "since": "v0.2.32",
@@ -44539,6 +44545,44 @@
    "status": "opt-in",
    "owner": "core",
    "note": "[checked] opt-in (Linux): reserves streamed KV host copy via mmap and pins pages in steps as context grows (src/core/layer.cpp, include/strata/core/kv_lazy.hpp; adapted from dzubakin/strata-scoria, MIT).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_KV_HOST_LAZY_SLOTS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 26115,
+     "backend": "cuda-hip",
+     "fn": "value"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:926",
+    "docs/DETAILS.md:988",
+    "docs/DETAILS.md:989",
+    "docs/DETAILS.md:994"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": "",
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "core",
+   "note": "opt-in (Linux, requires STRATA_KV_HOST_LAZY=1 and the pipelined MTP groups): the main session and each batch slot pin their host KV on their own; with STRATA_KV_HOST_SHRINK=1 idle cells go back between requests.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -44599,7 +44643,11 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:983",
+    "docs/DETAILS.md:989",
+    "docs/DETAILS.md:994"
+   ],
    "first_commit": "83de0012c9",
    "first_date": "2026-12-09",
    "since": "v0.2.32",
@@ -93271,6 +93319,41 @@
    "status": "default",
    "owner": "program",
    "note": "[auto] on unless set to 0 (src/program/generate.cpp:4077)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SPILL_READ_ASYNC",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 27262,
+     "backend": "cuda-hip",
+     "fn": "value"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:926"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": "",
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "core",
+   "note": "opt-in (Linux, requires STRATA_KV_HOST_LAZY_SLOTS=1, --conversation-spill-split and --conversation-spill-persist): while an admission's conversation is read back from the SSD tier on a thread of its own, the other batch slots decode on; pictures, co-reads and a slot that reads its own turn keep the blocking read.",
    "retire_after": "",
    "retired_in": ""
   },

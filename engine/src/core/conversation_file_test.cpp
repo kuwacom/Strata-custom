@@ -70,7 +70,7 @@ ConversationCheckpoint checkpoint(size_t tokens, uint8_t seed) {
     return c;
 }
 
-SavedConversation sample() {
+SavedConversation sample(bool compact = false) {
     SavedConversation s;
     for (size_t i = 0; i < s.geometry.size(); ++i) s.geometry[i] = int64_t(100 + i);
     s.layer_lo = 0; s.layer_hi = 48;
@@ -83,7 +83,7 @@ SavedConversation sample() {
         kv.format = 2 + layer; kv.cells = 1024; kv.heads = 2; kv.head_dim = 256;
         kv.page_size = 64; kv.pooled_rows = layer == 2 ? 0 : 9; kv.idx_dim = 128;
         // > 16 MiB so the buffer spans several segments
-        kv.k = pattern(layer == 0 ? (17u << 20) + 5 : 4096, uint8_t(layer));
+        kv.k = pattern(!compact && layer == 0 ? (17u << 20) + 5 : 4096, uint8_t(layer));
         kv.v = pattern(4096 + layer, uint8_t(layer + 10));
         kv.k_scale = pattern(layer == 1 ? 0 : 512, uint8_t(layer + 20));
         kv.v_scale = pattern(512, uint8_t(layer + 30));
@@ -277,6 +277,135 @@ int main() {
         const fs::path p = dir / "split.bin";
         check(!session_file_write(p.string(), split, id, written, error), "layer-split image refused");
         check(!fs::exists(p) && no_temp(dir), "refused write leaves no file");
+    }
+    // format v2: every stage of a layer split in one file (cases adapted from PR #12190)
+    {
+        SavedConversation a = sample(), b = sample();
+        a.geometry[1] = b.geometry[1] = 48;
+        a.layer_hi = b.layer_lo = 15;
+        b.live.gdn[0] ^= 1;
+        b.checkpoints[1].tails[5] ^= 1;
+        b.kv.back().k = pattern(312, 77);
+        a.stage_images.push_back(std::move(b));
+        SessionFileIdentity two = id;
+        const fs::path p = dir / "two.bin";
+        size_t n = 0;
+        check(!session_file_write(p.string(), a, two, n, error) && !fs::exists(p), "split: missing device architecture refused");
+        two.stage_arch = {"cuda:sm_86", "cuda:sm_120"};
+        check(session_file_write(p.string(), a, two, n, error), "split: written");
+        const auto raw = slurp(p);
+        check(raw.size() == n && raw.at(8) == 2, "split: length and version 2");
+        SessionReadLimits l;
+        l.geometry = a.geometry;
+        l.layer_range = std::make_pair(int64_t(0), int64_t(15));
+        l.stage_limits.emplace_back();
+        l.stage_limits[0].geometry = a.geometry;
+        l.stage_limits[0].layer_range = std::make_pair(int64_t(15), int64_t(48));
+        auto same2 = [](const SavedConversation& x, const SavedConversation& y) {
+            if (!same(x, y) || x.stage_images.size() != y.stage_images.size()) return false;
+            for (size_t i = 0; i < x.stage_images.size(); ++i) if (!same(x.stage_images[i], y.stage_images[i])) return false;
+            return true;
+        };
+        SavedConversation out;
+        size_t rd = 0;
+        check(session_file_read(p.string(), two, out, rd, error, l) && rd == n && same2(a, out), "split: both stages round trip");
+        auto reject = [&](const SessionFileIdentity& as, const SessionReadLimits& limits, const char* label) {
+            std::string why;
+            SessionStatus st;
+            check(!session_file_read(p.string(), as, out, rd, why, limits, &st) && !why.empty() &&
+                  st.error == SessionError::invalid && same2(a, out), label);
+        };
+        check(rejects(p, two, "version") && rejects(good, two, "version", l), "split: v1 and v2 readers refuse each other's files");
+        SessionFileIdentity other = two;
+        other.model ^= 1; reject(other, l, "split: another model");
+        other = two; other.config ^= 1; reject(other, l, "split: another configuration");
+        other = two; other.stage_arch[1] = "cuda:sm_86"; reject(other, l, "split: another second device");
+        auto wrong = l;
+        wrong.stage_limits[0].max_kv_layers = 1; reject(two, wrong, "split: the second stage's limits apply to it");
+        wrong = l; wrong.stage_limits[0].layer_range = std::make_pair(int64_t(16), int64_t(48)); reject(two, wrong, "split: another carve, second stage");
+        wrong = l; wrong.layer_range = std::make_pair(int64_t(0), int64_t(16)); reject(two, wrong, "split: another carve, first stage");
+        wrong = l; wrong.stage_limits.push_back(l.stage_limits[0]); reject(two, wrong, "split: another stage count");
+        wrong = l; wrong.max_file_bytes = n - 1; reject(two, wrong, "split: file limit");
+        // every region: stage count, ordinal, architecture, size, first payload, second payload, checksums, end marker
+        for (size_t pos : {size_t(64), size_t(72), size_t(87), size_t(208), size_t(5000), n / 2, n - 400, n - 25, n - 17, n - 16, n - 1}) {
+            auto d = raw; d.at(pos) ^= 1; spit(p, d);
+            reject(two, l, "split: corruption");
+        }
+        for (size_t cut : {size_t(63), size_t(80), n / 2, n - 5000, n - 1}) {
+            auto d = raw; d.resize(cut); spit(p, d);
+            reject(two, l, "split: truncation");
+        }
+        fs::remove(p);
+        auto refused = [&](auto change, const char* label) {
+            SavedConversation bad = a;
+            change(bad);
+            check(!session_file_write(p.string(), bad, two, n, error) && !fs::exists(p) && no_temp(dir), label);
+        };
+        refused([](auto& s) { s.stage_images[0].live.ids[0] ^= 1; }, "split: stages of different tokens refused");
+        refused([](auto& s) { s.stage_images[0].checkpoints.pop_back(); }, "split: a stage without a checkpoint refused");
+        refused([](auto& s) { s.stage_images[0].checkpoints[0].ids[0] ^= 1; }, "split: different checkpoints refused");
+        refused([](auto& s) { s.stage_images[0].layer_lo++; }, "split: a gap between the stages refused");
+        refused([](auto& s) { s.stage_images[0].layer_hi--; }, "split: missing last layers refused");
+        refused([](auto& s) { s.stage_images[0].cvec = !s.cvec; }, "split: different steering refused");
+        refused([](auto& s) { s.stage_images[0].live.stage_parts.emplace_back(); }, "split: stage parts inside a stage refused");
+#ifdef STRATA_WITH_LOOP
+        refused([](auto& s) { s.loop_key = 42; }, "split: different Loop keys refused");
+        {
+            SavedConversation looped = a;
+            looped.loop_key = looped.stage_images[0].loop_key = 42;
+            check(session_file_write(p.string(), looped, two, n, error) && session_file_read(p.string(), two, out, rd, error, l) &&
+                  out.loop_key == 42 && out.stage_images[0].loop_key == 42, "split: both Loop keys survive");
+            fs::remove(p);
+        }
+#endif
+        // the free-space reserve is held during the write, not only before it
+        std::error_code sec;
+        const uint64_t avail = fs::space(dir, sec).available;
+        SessionWriteOptions wo;
+        SessionStatus st;
+        wo.min_free_bytes = avail;
+        wo.hold_free_bytes = true;
+        check(!session_file_write(p.string(), a, two, n, error, wo, &st) && st.error == SessionError::storage && no_temp(dir),
+              "reserve: refused before the write");
+        wo.min_free_bytes = 1;
+        for (int fail_at : {1, 2, 3}) {   // the first block, the second, the last partial one
+            int asked = 0;
+            wo.fault = [&](const char* step) { return std::string(step) == "reserve" && ++asked == fail_at ? ENOSPC : 0; };
+            check(!session_file_write(p.string(), a, two, n, error, wo, &st) && st.error == SessionError::storage &&
+                  asked == fail_at && !fs::exists(p) && no_temp(dir), "reserve: reached during the write, nothing left");
+        }
+        wo.fault = {};
+        check(session_file_write(p.string(), a, two, n, error, wo, &st) && slurp(p) == raw, "reserve: kept, the same file");
+    }
+    for (int count : {3, 64, 65}) {
+        SavedConversation root = sample(true);
+        root.geometry[1] = count;
+        root.layer_hi = 1;
+        SessionReadLimits limits;
+        limits.geometry = root.geometry;
+        limits.layer_range = std::make_pair(int64_t(0), int64_t(1));
+        for (int i = 1; i < count; ++i) {
+            SavedConversation stage = sample(true);
+            stage.geometry = root.geometry;
+            stage.layer_lo = i;
+            stage.layer_hi = i + 1;
+            stage.live.gdn[0] ^= uint8_t(i);
+            root.stage_images.push_back(std::move(stage));
+            auto& lim = limits.stage_limits.emplace_back();
+            lim.geometry = root.geometry;
+            lim.layer_range = std::make_pair(int64_t(i), int64_t(i + 1));
+        }
+        const fs::path p = dir / ("stages-" + std::to_string(count));
+        SessionFileIdentity many = id;
+        many.stage_arch.assign((size_t) count, "cuda:sm_86");
+        const bool saved = session_file_write(p.string(), root, many, written, error);
+        if (count > 64) { check(!saved && !fs::exists(p), "split: too many stages refused"); continue; }
+        SavedConversation out;
+        size_t rd = 0;
+        bool ok = saved && session_file_read(p.string(), many, out, rd, error, limits) && rd == written && same(root, out) &&
+                  out.stage_images.size() == root.stage_images.size();
+        for (size_t i = 0; ok && i < out.stage_images.size(); ++i) ok = same(root.stage_images[i], out.stage_images[i]);
+        check(ok, "split: many stages round trip");
     }
     // a write into a missing directory fails cleanly
     check(!session_file_write((dir / "nope" / "x.bin").string(), original, id, written, error),

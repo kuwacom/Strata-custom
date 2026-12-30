@@ -748,6 +748,13 @@ std::vector<strata::core::KvLazy> g_kv_lazy;
 uint64_t g_kv_lazy_reserved_bytes = 0;
 int64_t g_kv_lazy_min_cells = std::numeric_limits<int64_t>::max();
 int g_kv_host_lazy_auto = -1;
+bool g_kv_lazy_unpin_failed = false;
+std::string g_kv_lazy_fault;   // the first pin or unpin error that was not a lack of memory
+
+void kv_lazy_note_fault(const std::string& what) {
+    std::fprintf(stderr, "strata: KV streaming: %s\n", what.c_str());
+    if (g_kv_lazy_fault.empty()) g_kv_lazy_fault = what;
+}
 
 void kv_lazy_refresh_min_cells() {
     if (g_kv_lazy.empty()) {
@@ -797,13 +804,21 @@ bool kv_lazy_register(uint8_t* p, uint64_t n) {
     }
 #endif
     void* dp = nullptr;
-    if (cudaHostRegister(p, static_cast<size_t>(n), cudaHostRegisterPortable | cudaHostRegisterMapped) != cudaSuccess) {
+    if (const cudaError_t e = cudaHostRegister(p, static_cast<size_t>(n), cudaHostRegisterPortable | cudaHostRegisterMapped);
+        e != cudaSuccess) {
         (void) cudaGetLastError();
+        if (e != cudaErrorMemoryAllocation)
+            kv_lazy_note_fault(std::string("pinning a host copy failed: ") + cudaGetErrorString(e));
         return false;
     }
-    if (cudaHostGetDevicePointer(&dp, p, 0) != cudaSuccess || dp != static_cast<void*>(p)) {
+    if (const cudaError_t e = cudaHostGetDevicePointer(&dp, p, 0); e != cudaSuccess || dp != static_cast<void*>(p)) {
         (void) cudaGetLastError();
-        (void) cudaHostUnregister(p);
+        kv_lazy_note_fault(std::string("a pinned host copy has no device mapping at its own address: ") + cudaGetErrorString(e));
+        if (const cudaError_t u = cudaHostUnregister(p); u != cudaSuccess) {
+            (void) cudaGetLastError();
+            g_kv_lazy_unpin_failed = true;
+            kv_lazy_note_fault(std::string("the driver could not unpin a host copy: ") + cudaGetErrorString(u));
+        }
         return false;
     }
 #if defined(__linux__) && (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906))
@@ -813,8 +828,13 @@ bool kv_lazy_register(uint8_t* p, uint64_t n) {
     return true;
 }
 
-void kv_lazy_unregister(uint8_t* p, uint64_t n) {
-    if (cudaHostUnregister(p) != cudaSuccess) (void) cudaGetLastError();
+bool kv_lazy_unregister(uint8_t* p, uint64_t n) {
+    if (const cudaError_t e = cudaHostUnregister(p); e != cudaSuccess) {
+        (void) cudaGetLastError();
+        g_kv_lazy_unpin_failed = true;   // still registered as far as anyone knows: its note and its pages stay
+        kv_lazy_note_fault("the driver could not unpin " + std::to_string(n >> 10) + " KiB of a host copy: " + cudaGetErrorString(e));
+        return false;
+    }
 #if defined(__linux__) && (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906))
     uint64_t cur = g_hip_kv_pinned_bytes.load(std::memory_order_relaxed);
     while (cur >= n && !g_hip_kv_pinned_bytes.compare_exchange_weak(cur, cur - n, std::memory_order_relaxed)) {}
@@ -822,6 +842,7 @@ void kv_lazy_unregister(uint8_t* p, uint64_t n) {
     (void) n;
 #endif
     strata::core::forget_registered_range(p);
+    return true;
 }
 
 bool kv_lazy_pin_state(strata::core::KvLazy& l, int64_t cells) {
@@ -1150,6 +1171,12 @@ uint64_t qsa_kv_host_lazy_pinned_bytes() {
     return pinned;
 }
 
+uint64_t qsa_kv_host_grow_bytes(int64_t cells) {
+    uint64_t n = 0;
+    for (const auto& l : g_kv_lazy) n += strata::core::kv_lazy_grow_bytes(l, cells);
+    return n;
+}
+
 bool qsa_kv_host_ensure(int64_t cells) {
     if (g_kv_lazy.empty()) return true;
     int64_t before = 0, after = 0;
@@ -1196,7 +1223,7 @@ void qsa_kv_host_release(QsaState& st) {
     if (st.host_cpu_base == nullptr || g_kv_lazy.empty()) return;
     for (size_t i = 0; i < g_kv_lazy.size(); ++i) {
         if (g_kv_lazy[i].base != st.host_cpu_base) continue;
-        strata::core::kv_lazy_unpin_all(g_kv_lazy[i], kv_lazy_unregister);
+        if (g_kv_lazy_unpin_failed || !strata::core::kv_lazy_unpin_all(g_kv_lazy[i], kv_lazy_unregister)) return;   // the process is ending: it keeps the mapping
         const size_t n = g_kv_lazy[i].alloc_bytes;
         if (g_kv_host_bytes >= n) g_kv_host_bytes -= n;
         if (g_kv_lazy_reserved_bytes >= n) g_kv_lazy_reserved_bytes -= n;
@@ -1265,6 +1292,70 @@ int64_t qsa_kv_host_shrink(int64_t cells) {
                      static_cast<double>(pinned) / 1073741824.0,
                      static_cast<double>(g_kv_lazy_reserved_bytes) / 1073741824.0,
                      static_cast<double>(back) / 1073741824.0);
+    return static_cast<int64_t>(back);
+}
+
+// The registry entries of one session's states, looked up for the length of one call: g_kv_lazy may move its elements.
+static std::vector<strata::core::KvLazy*> kv_lazy_group(const std::vector<const uint8_t*>& bases) {
+    std::vector<strata::core::KvLazy*> out;
+    for (auto& l : g_kv_lazy)
+        if (std::find(bases.begin(), bases.end(), l.base) != bases.end()) out.push_back(&l);
+    return out;
+}
+
+// The block qsa_kv_host_shrink cuts at: kv_lazy_keep's floor and hysteresis, moved up to the end of a registration.
+static int64_t kv_lazy_tail_from(const strata::core::KvLazy& l, int64_t cells) {
+    const int64_t keep = strata::core::kv_lazy_keep(l, cells);
+    for (const int64_t e : l.ends)
+        if (e >= keep) return e;
+    return l.done;
+}
+
+int64_t qsa_kv_host_pinned_cells(const std::vector<const uint8_t*>& bases) {
+    int64_t m = std::numeric_limits<int64_t>::max();
+    for (const auto* l : kv_lazy_group(bases)) m = std::min(m, strata::core::kv_lazy_pinned_cells(*l));
+    return m;
+}
+
+uint64_t qsa_kv_host_grow_bytes(const std::vector<const uint8_t*>& bases, int64_t cells) {
+    uint64_t n = 0;
+    for (const auto* l : kv_lazy_group(bases)) {
+        const int64_t want = strata::core::kv_lazy_blocks(*l, cells);
+        for (const auto& a : l->arrays) n += strata::core::kv_lazy_reg_bytes(*l, a.second, l->done, want);
+    }
+    return n;
+}
+
+bool qsa_kv_host_ensure(const std::vector<const uint8_t*>& bases, int64_t cells) {
+    if (!g_kv_lazy_fault.empty()) return false;
+    const bool ok = strata::core::kv_lazy_pin_group(kv_lazy_group(bases), cells, kv_lazy_register, kv_lazy_unregister);
+    kv_lazy_refresh_min_cells();
+    return ok;
+}
+
+uint64_t qsa_kv_host_shrinkable(const std::vector<const uint8_t*>& bases, int64_t cells) {
+    uint64_t n = 0;
+    for (const auto* l : kv_lazy_group(bases))
+        for (const auto& a : l->arrays)
+            n += strata::core::kv_lazy_reg_bytes(*l, a.second, kv_lazy_tail_from(*l, cells), l->done);
+    return n;
+}
+
+const char* qsa_kv_host_fault() { return g_kv_lazy_fault.empty() ? nullptr : g_kv_lazy_fault.c_str(); }
+
+int64_t qsa_kv_host_shrink(const std::vector<const uint8_t*>& bases, int64_t cells) {
+    if (g_kv_lazy_unpin_failed) return -1;
+    const uint64_t back = qsa_kv_host_shrinkable(bases, cells);
+    for (auto* l : kv_lazy_group(bases)) {
+        if (strata::core::kv_lazy_drop_tail(*l, kv_lazy_tail_from(*l, cells), kv_lazy_unregister) < 0) {
+            kv_lazy_refresh_min_cells();
+            return -1;
+        }
+        if (l->drop_errno != 0)
+            std::fprintf(stderr, "strata: KV streaming: the lazy host copy keeps its RAM past %lld cells: %s\n",
+                         static_cast<long long>(strata::core::kv_lazy_pinned_cells(*l)), std::strerror(l->drop_errno));
+    }
+    kv_lazy_refresh_min_cells();
     return static_cast<int64_t>(back);
 }
 
@@ -1705,7 +1796,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
                 st.host_device_base = nullptr;
                 st.host_allocation_bytes = 0;
 #if defined(__linux__)
-                (void) munmap(h, (size_t) bytes);
+                if (!g_kv_lazy_unpin_failed) (void) munmap(h, (size_t) bytes);
 #endif
                 kv_lazy_refresh_min_cells();
                 cleanup_e12_on_fail();
