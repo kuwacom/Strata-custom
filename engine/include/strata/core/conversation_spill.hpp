@@ -22,6 +22,7 @@
 #include "strata/core/conversation_file.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
@@ -515,10 +516,11 @@ public:
     /// Reads entry `serial` back into `out` (bounded by `limits`, the identity checked) and removes the entry.  False: `out` is
     /// unchanged and the entry is gone (or was not there).  The file is read outside the lock: the entry leaves the list first.
     /// A persistent tier keeps an entry that was refused only for RAM (`*ram_short`: limits.admit said no, or an allocation
-    /// failed): the file is intact and reads back once RAM allows.
+    /// failed): the file is intact and reads back once RAM allows.  So it does one whose read limits.cancel gave up (`*cancelled`).
     bool take_serial(uint64_t serial, const SessionFileIdentity& id, const SessionReadLimits& limits, SavedConversation& out,
-                     std::string& error, bool* ram_short = nullptr) {
+                     std::string& error, bool* ram_short = nullptr, bool* cancelled = nullptr) {
         if (ram_short) *ram_short = false;
+        if (cancelled) *cancelled = false;
         std::filesystem::path f;
         std::optional<Entry> listed;
         bool peer = false, keep = false;
@@ -557,10 +559,11 @@ public:
             error = "the entry's index does not describe its session file";
         }
         if (ram_short) *ram_short = short_of_ram;
+        if (cancelled) *cancelled = st.cancelled;
         if (!keep) {
             std::error_code ec;
             std::filesystem::remove(f, ec);
-        } else if (!ok && !short_of_ram) {
+        } else if (!ok && !short_of_ram && !st.cancelled) {
             std::lock_guard<std::mutex> lk(mu_);
             const size_t i = index_locked(serial);
             if (i != SIZE_MAX) {
@@ -1042,6 +1045,78 @@ std::pair<int64_t, bool> conversation_image_prefix(const SavedConversation& s, c
         if (n > m.first) m = {n, false};
     }
     return m;
+}
+
+/// STRATA_SPILL_READ_ASYNC: one take_serial() on a thread of its own, so the caller can serve other conversations while the file
+/// is read and checked.  That thread uses the tier (which locks itself) and what this object owns - its own copies of the
+/// identity and the limits, and the image being read.  The RAM decisions before it and the restore after it are the caller's.
+/// `limits.cancel` and `limits.progress` are this object's; a caller's `limits.admit` runs on the thread.
+class SpillReader {
+public:
+    struct Result {
+        bool ok = false, ram_short = false, cancelled = false;   // as take_serial says; ram_short also for a failed allocation
+        double ms = 0;                                           // the read itself
+        std::chrono::steady_clock::time_point ended{};           // when it was over, whenever join() is called
+        std::string error;
+        SavedConversation image;
+    };
+    /// `on_start` runs first on the thread, `on_done` last, once done() is true.  Throws std::system_error when no thread
+    /// can be started: nothing was read.
+    SpillReader(ConversationSpill& tier, uint64_t serial, const SessionFileIdentity& id, const SessionReadLimits& limits,
+                std::function<void()> on_start = {}, std::function<void()> on_done = {})
+        : tier_(tier), serial_(serial), id_(id), limits_(limits), on_start_(std::move(on_start)), on_done_(std::move(on_done)) {
+        limits_.cancel = [this] { return cancel_.load(std::memory_order_acquire); };
+        limits_.progress = [this](uint64_t done, uint64_t) { read_.store(done, std::memory_order_release); };
+        th_ = std::thread([this] { run(); });
+    }
+    SpillReader(const SpillReader&) = delete;
+    SpillReader& operator=(const SpillReader&) = delete;
+    ~SpillReader() { cancel(); if (th_.joinable()) th_.join(); }
+    bool done() const { return done_.load(std::memory_order_acquire); }
+    uint64_t bytes_read() const { return read_.load(std::memory_order_acquire); }
+    /// Gives the read up at its next block (at most 16 MiB); a persistent tier keeps the entry.
+    void cancel() { cancel_.store(true, std::memory_order_release); }
+    /// The result, once the thread has ended: nothing else hands out the image.
+    Result& join() { if (th_.joinable()) th_.join(); return result_; }
+
+private:
+    void run() {
+        const auto t0 = std::chrono::steady_clock::now();
+        try {
+            if (on_start_) on_start_();
+            result_.ok = tier_.take_serial(serial_, id_, limits_, result_.image, result_.error, &result_.ram_short, &result_.cancelled);
+        } catch (...) {   // (take_serial reports what the file does; what leaves it is an allocation)
+            result_.ram_short = true;
+        }
+        result_.ended = std::chrono::steady_clock::now();
+        result_.ms = std::chrono::duration<double, std::milli>(result_.ended - t0).count();
+        done_.store(true, std::memory_order_release);
+        if (on_done_) on_done_();
+    }
+    ConversationSpill& tier_;
+    const uint64_t serial_;
+    const SessionFileIdentity id_;
+    SessionReadLimits limits_;
+    std::function<void()> on_start_, on_done_;
+    std::atomic<bool> cancel_{false}, done_{false};
+    std::atomic<uint64_t> read_{0};
+    Result result_;
+    std::thread th_;   // last: it starts once the members above exist
+};
+
+/// Whether `image`, read beside other work, is still what the match `m` promised this prompt: the entry has not been replaced or
+/// evicted meanwhile, and the image gives the same prefix, for the same pictures and steering.
+template <class Token>
+bool spill_read_current(const ConversationSpill& tier, const ConversationCache::Match& m, const SavedConversation& image,
+                        const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images,
+#ifdef STRATA_WITH_LOOP
+                        bool cvec, uint64_t loop_key = 0) {
+    const auto p = conversation_image_prefix(image, prompt, images, cvec, loop_key);
+#else
+                        bool cvec) {
+    const auto p = conversation_image_prefix(image, prompt, images, cvec);
+#endif
+    return p.first == m.tokens && p.second == m.live && tier.find(m.serial).has_value();
 }
 
 /// P2 step 2c: writes parked conversations to the SSD tier on its own thread, so a request's park does not wait for the disk.

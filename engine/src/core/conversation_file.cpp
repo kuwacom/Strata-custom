@@ -600,7 +600,10 @@ class FileSource {
 public:
     explicit FileSource(RawFile& f) : buf_(aligned_block()), f_(f) {}
     bool ok() const { return buf_ != nullptr; }
-    std::string error() const { return buf_ ? f_.error() : std::string("out of memory for the read buffer"); }
+    std::string error() const {
+        if (stopped_) return "given up";
+        return buf_ ? f_.error() : std::string("out of memory for the read buffer");
+    }
     SessionError kind() const { return buf_ ? f_.kind() : SessionError::memory; }
     bool read(void* p, size_t n) {
         uint8_t* d = static_cast<uint8_t*>(p);
@@ -613,10 +616,12 @@ public:
         return true;
     }
     std::optional<Ticker> progress;
+    std::function<bool()> cancel;   // before each block
     uint64_t expected = 0;
 private:
     bool fill() {
         at_ = have_ = 0;
+        if (cancel && cancel()) { stopped_ = true; return false; }
         while (have_ < kBlock) {
             const long long r = f_.read_some(buf_.get() + have_, kBlock - have_);
             if (r < 0) return false;
@@ -633,6 +638,7 @@ private:
     RawFile& f_;
     size_t at_ = 0, have_ = 0;
     uint64_t total_ = 0;
+    bool stopped_ = false;
 };
 
 // ---- serialization: the same walk counts (f == nullptr) and writes
@@ -1395,6 +1401,7 @@ bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConv
     if (!f.ok()) { st.error = SessionError::memory; error = "session file: " + f.error(); return false; }
     // installed before the first block (the header's) is read: every block reports, the first one included
     if (limits.progress) f.progress.emplace(limits.progress);
+    if (limits.cancel) f.cancel = [&] { return st.cancelled = limits.cancel(); };
     f.expected = size;
     uint8_t h[kHeader];
     if (!f.read(h, kHeader)) { st.error = f.kind(); error = "session file: header read error: " + f.error(); return false; }

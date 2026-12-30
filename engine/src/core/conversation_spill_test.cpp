@@ -453,6 +453,150 @@ int main() {
             for (int c = 20; c < 30; ++c) check(s.put(img(1000 * c, 5, 21), id, e, nullptr, wo) && s.bytes() <= s.budget().cap, "split: LRU under the cap");
             check(s.best(next(29000, 5), {}, true).tokens == 5 && s.best(next(20000, 5), {}, true).tokens == 0, "split: the oldest went");
         }
+        fs::remove_all(d, ec);
+        {   // STRATA_SPILL_READ_ASYNC: a read on a thread of its own
+            struct Gate {   // holds the reader where a test puts it
+                std::mutex mu;
+                std::condition_variable cv;
+                bool in = false, open = false;
+                void pass() {
+                    std::unique_lock<std::mutex> lk(mu);
+                    in = true;
+                    cv.notify_all();
+                    cv.wait(lk, [&] { return open; });
+                }
+                void wait_in() { std::unique_lock<std::mutex> lk(mu); cv.wait(lk, [&] { return in; }); }
+                void release() { { std::lock_guard<std::mutex> lk(mu); open = true; } cv.notify_all(); }
+            };
+            auto held_at = [&](Gate& gate) {   // stops after the file is open and its header checked
+                auto l = limits_for(21);
+                l.admit = [&gate](uint64_t, std::string&) { gate.pass(); return true; };
+                return l;
+            };
+            auto files_of = [&](const ConversationSpill& s, uint64_t serial) {
+                const auto en = s.find(serial);
+                return en && fs::exists(en->file) && fs::exists(fs::path(en->file).replace_extension(".meta"));
+            };
+            const uint64_t big_cap = uint64_t(200) << 20;
+            const auto none = std::vector<ConversationImageKey>{};
+            uint64_t big_serial = 0;
+            {
+                ConversationSpill s;
+                check(s.open(d, big_cap, e, nullptr, &id, &adopted), "beside: opens");
+                check(s.put(img(1000, 5, 21), id, e, nullptr, wo) && s.put(img(2000, 5, 21), id, e, nullptr, wo), "beside: two written");
+                const auto m = s.best(next(1000, 5), none, true);
+                {   // slow disk: the caller goes on, uses the tier, and gets the whole image at the end
+                    Gate gate;
+                    std::atomic<int> woke{0};
+                    std::atomic<bool> done_first{false};
+                    std::optional<SpillReader> r;
+                    r.emplace(s, m.serial, SessionFileIdentity(id), held_at(gate), std::function<void()>{},
+                              [&] { done_first = r->done(); ++woke; });
+                    gate.wait_in();
+                    int windows = 0;
+                    for (; windows < 100; ++windows) check(!r->done() && s.best(next(2000, 5), none, true).tokens == 5, "beside: windows run while it reads");
+                    check(s.put(img(5000, 5, 21), id, e, nullptr, wo), "beside: the tier takes a write meanwhile");
+                    gate.release();
+                    auto& got = r->join();
+                    check(windows == 100 && got.ok && !got.cancelled && !got.ram_short && woke == 1 && done_first && r->bytes_read() > 0 && got.ms > 0,
+                          "beside: it ends once, done before the caller is woken");
+                    check(equal(got.image, img(1000, 5, 21)) && files_of(s, m.serial), "beside: the image is whole and the entry stays");
+                    check(spill_read_current(s, m, got.image, next(1000, 5), none, true), "beside: it serves the prompt that asked");
+                    // another conversation, prefix length, steering or picture
+                    auto shorter = m;
+                    shorter.tokens = 2;
+                    check(!spill_read_current(s, m, got.image, next(2000, 5), none, true) &&
+                          !spill_read_current(s, shorter, got.image, next(1000, 5), none, true) &&
+                          !spill_read_current(s, m, got.image, next(1000, 5), none, false) &&
+                          !spill_read_current(s, m, got.image, next(1000, 5), {ConversationImageKey{1, 9}}, true),
+                          "beside: it serves no other prompt, prefix, steering or picture");
+#ifdef STRATA_WITH_LOOP
+                    check(!spill_read_current(s, m, got.image, next(1000, 5), none, true, 3), "beside: nor another loop mode");
+#endif
+                }
+                {   // given up before the first block, and by the destructor
+                    Gate gate;
+                    SpillReader r(s, m.serial, id, limits_for(21), [&] { gate.pass(); });
+                    gate.wait_in();
+                    r.cancel();
+                    gate.release();
+                    check(!r.join().ok && r.join().cancelled && !r.join().ram_short && r.join().image.live.ids.empty() && files_of(s, m.serial),
+                          "beside: given up, nothing handed out, the entry and its files stay");
+                    { SpillReader gone(s, m.serial, id, limits_for(21)); }
+                    check(files_of(s, m.serial), "beside: left without a join, the entry stays");
+                }
+                {   // given up inside a file of several blocks
+                    auto big = img(7000, 5, 21);
+                    big.live.gdn.assign(40 << 20, 7);
+                    check(s.put(big, id, e, &big_serial, wo), "beside: a file of several blocks");
+                    Gate gate;
+                    SpillReader r(s, big_serial, id, held_at(gate));
+                    gate.wait_in();
+                    const uint64_t at = r.bytes_read();
+                    r.cancel();
+                    gate.release();
+                    check(!r.join().ok && r.join().cancelled && r.bytes_read() == at && at > 0 && files_of(s, big_serial),
+                          "beside: given up at the next block, the entry stays");
+                }
+                {   // no RAM, by the preflight and by an allocation that throws on the thread
+                    auto tight = limits_for(21);
+                    tight.admit = [](uint64_t, std::string& w) { w = "short"; return false; };
+                    SpillReader r(s, m.serial, id, tight);
+                    check(!r.join().ok && r.join().ram_short && !r.join().cancelled && files_of(s, m.serial), "beside: a RAM refusal keeps the entry");
+                    SpillReader t(s, m.serial, id, limits_for(21), [] { throw std::bad_alloc(); });
+                    check(!t.join().ok && t.join().ram_short && t.done() && files_of(s, m.serial), "beside: a failed allocation keeps the entry");
+                }
+                {   // replaced by the grown conversation while it is read: the old image is not used
+                    Gate gate;
+                    SpillReader r(s, m.serial, id, held_at(gate));
+                    gate.wait_in();
+                    check(s.put(img(1000, 9, 21), id, e, nullptr, wo) && !s.find(m.serial), "beside: replaced meanwhile");
+                    gate.release();
+                    const auto& got = r.join();
+                    check(!spill_read_current(s, m, got.image, next(1000, 5), none, true) && s.best(next(1000, 9), none, true).tokens == 9,
+                          "beside: a replaced entry's image is not used, the newer one stays");
+                }
+                {   // gone before the read starts
+                    const auto m5 = s.best(next(5000, 5), none, true);
+                    Gate gate;
+                    SpillReader r(s, m5.serial, id, limits_for(21), [&] { gate.pass(); });
+                    gate.wait_in();
+                    check(s.drop_serial(m5.serial), "beside: dropped meanwhile");
+                    gate.release();
+                    check(!r.join().ok && !r.join().cancelled && !r.join().ram_short, "beside: a dropped entry is not read");
+                }
+                {   // damaged, and of another configuration: refused and dropped, as by a read on the caller's thread
+                    const auto m2 = s.best(next(2000, 5), none, true);
+                    const fs::path f2 = s.find(m2.serial)->file;
+                    { std::fstream io(f2, std::ios::in | std::ios::out | std::ios::binary); io.seekp((std::streamoff) (fs::file_size(f2) - 1000)); io.put('\x7f'); }
+                    SpillReader r(s, m2.serial, id, limits_for(21));
+                    check(!r.join().ok && !r.join().cancelled && !r.join().ram_short && r.join().image.live.ids.empty() && !s.find(m2.serial) &&
+                          !fs::exists(f2), "beside: a damaged file is refused and dropped");
+                    uint64_t other = 0;
+                    check(s.put(img(6000, 5, 21), id, e, &other, wo), "beside: one more");
+                    SpillReader q(s, other, moved, limits_for(21));
+                    check(!q.join().ok && !s.find(other), "beside: another configuration is refused");
+                }
+                {   // a stop while it reads
+                    SpillReader r(s, big_serial, id, limits_for(21));
+                    r.cancel();
+                    (void) r.join();
+                    s.close();
+                }
+            }
+            {
+                ConversationSpill s;
+                check(s.open(d, big_cap, e, nullptr, &id, &adopted) && adopted == 2, "beside: a restart finds what was being read");
+                const auto m = s.best(next(7000, 5), none, true);
+                SpillReader r(s, m.serial, id, limits_for(21));
+                check(r.join().ok && r.join().image.live.gdn == std::vector<uint8_t>(40 << 20, 7), "beside: and reads it back");
+            }
+            fs::remove_all(d, ec);
+        }
+        {
+            ConversationSpill s;
+            check(s.open(d, cap, e, nullptr, &id, &adopted) && s.put(img(1000, 5, 21), id, e, nullptr, wo), "split: one entry of this layout");
+        }
         {   // another split (its layer ends are in the configuration) adopts nothing
             ConversationSpill s;
             check(s.open(d, cap, e, nullptr, &moved, &adopted) && adopted == 0 && s.size() == 0, "split: another layout adopts nothing");

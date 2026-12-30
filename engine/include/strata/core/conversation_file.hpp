@@ -137,6 +137,8 @@ struct SessionStatus {
     bool published = false;
     // write (POSIX): this filesystem cannot flush a folder (fsync EINVAL); the save succeeded without that flush
     bool dir_flush_unsupported = false;
+    // read: `limits.cancel` gave it up.  It says nothing about the file, which may be read again
+    bool cancelled = false;
 };
 
 // Progress of a file transfer: (bytes done, bytes in the file).  A write reports once when its temporary file is
@@ -241,6 +243,7 @@ struct SessionReadLimits {
     // parse holds at its peak (session_read_peak_bytes); false refuses the file.  Not a reservation.
     std::function<bool(uint64_t need_bytes, std::string& why)> admit;
     SessionProgress progress;
+    std::function<bool()> cancel;   // asked before every block: true gives the read up (`status->cancelled`)
     // format v2: the later stages' limits (the first stage uses *this).  Empty: only v1 is read; otherwise only v2
     // with exactly these stages.
     std::vector<SessionReadLimits> stage_limits;

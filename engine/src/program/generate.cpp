@@ -21609,6 +21609,7 @@ int main(int argc, char** argv) {
         // EOF after QUIT used to lock a destroyed mutex (undefined behaviour; an abort on macOS).
         struct StdinShared {
             std::atomic<bool> stop_req{false};
+            std::atomic<uint64_t> stops{0};   // the STOP lines read so far: a GEN clears stop_req, never this
             std::mutex mu;
             std::condition_variable cv;
             std::deque<std::string> lines;
@@ -21657,7 +21658,7 @@ int main(int argc, char** argv) {
             };
             while (getline_fd(l)) {
                 if (!l.empty() && l.back() == '\r') l.pop_back();
-                if (l == "STOP") { st->stop_req.store(true); g_prompt_stop_req.store(true); continue; }
+                if (l == "STOP") { st->stop_req.store(true); st->stops.fetch_add(1); g_prompt_stop_req.store(true); continue; }
                 std::lock_guard<std::mutex> lk(st->mu);
                 // a STOP read before this request's line is stale; one read after it is for it.  Cleared here, in
                 // order: the main loop cleared it only after popping the line (and a profile save, a VRAM query), so
@@ -27200,6 +27201,66 @@ int main(int argc, char** argv) {
                 if (!pump(false)) return false;
             return pmtp_settle();
         };
+        // #879: what the start of a request does after non-finite logits (there).  `then`: what the log says comes next.  Without
+        // `device` only what the host keeps goes: before a stop saves, when no request follows
+        auto flush_nonfinite = [&](const char* then = "reading this prompt from token 0", bool device = true) {
+            nan_flush = false;
+            if (nf_prompt_windows) {
+                nf_prompt_windows = false;
+                short_read_off_once = o.short_read > 0;
+            }
+            if (device) {
+                // #9854: clear all drafter state and live GPU session state on non-finite flush so
+                // zero poisoned recurrence / KV / drafter ring buffers can survive into subsequent requests.
+                df2.reset();
+                strata::core::session_zero(ss, g, nullptr, main_cs);
+                for (size_t i = 0; i < stages.size(); ++i) {
+                    const strata::core::OnDevice on(stages[i]->dev);
+                    strata::core::session_zero(stages[i]->ss, g, nullptr, stages[i]->stream);
+                }
+                sample_main_kv_stream(true);
+            }
+            const size_t n_checks = checks.size();
+            live_ok = false;
+            checks.clear();
+            tail_ckpt_len = -1;
+            const size_t n_parked = conversations.clear() + spill_clear();   // (the SSD tier's and the writer's too)
+            size_t n_slots = 0, n_running = 0;
+            for (size_t bi = 0; bi < bs.size(); ++bi) {
+                BSlot& sl = bs[bi];
+                if (sl.active) {   // a running slot finishes its reply, but is not kept as a cache after it
+                    sl.tainted = true;
+                    ++n_running;
+                    // STRATA_SLOT_CKPT_MOVE reads a running slot's checkpoints (and a finished one's: lent_slot):
+                    // they predate the flush, so they go now
+                    if (slot_ckpt_move_env()) {
+                        if (ckpt_pool.on())
+                            for (ConvCheckpoint& c : sl.checks) ckpt_pool.give(std::move(c));
+                        sl.checks.clear();
+                    }
+                } else if (sl.cached) {
+                    sl.cached = false;
+                    sl.partial = false;
+                    sl.checks.clear();
+                    release_slot_shared_kv((int) bi);
+                    ++n_slots;
+                }
+            }
+            std::fprintf(stderr, "strata serve: after non-finite logits (#879): dropped the live session, %zu "
+                                 "checkpoint%s, %zu parked conversation%s and %zu idle slot%s (%zu running slot%s "
+                                 "not kept after their reply); %s\n", n_checks,
+                         n_checks == 1 ? "" : "s", n_parked, n_parked == 1 ? "" : "s", n_slots,
+                         n_slots == 1 ? "" : "s", n_running, n_running == 1 ? "" : "s", then);
+        };
+        // STRATA_SPILL_READ_ASYNC=1 (opt-in): the other slots decode on while an admission's conversation is read back from the
+        // SSD tier (the request path, below).  Only where each session pins its own host K/V: what the read needs is pinned
+        // before it starts, and the slots' windows need no more while it runs.
+        const bool spill_read_async = kv_host_slots && split_spill && spill.persistent() && [] {
+            const char* v = ::strata::program::RuntimeConfig::value("STRATA_SPILL_READ_ASYNC");
+            return v != nullptr && v[0] == '1';
+        }();
+        if (spill_read_async)
+            std::fprintf(stderr, "strata serve: STRATA_SPILL_READ_ASYNC=1: the slots decode on while the SSD tier is read\n");
         for (;;) {
             line_drain_ms = 0.0;
             strata::core::manifest::instance().flush_if_dirty("request");   // STRATA_MANIFEST: what the last request added (a no-op when off)
@@ -27420,6 +27481,7 @@ int main(int argc, char** argv) {
                     g_prompt_stop_req.store(false);   // the prompt read's cancel flag resets with it (#962/#3675)
                 }
             }
+            const uint64_t stops0 = in_shared->stops.load();   // a STOP counted past this one is for this request
             err.clear();
             // Disk sessions: SAVE <path> | RESTORE <path>, between requests (the path runs to the end of the line,
             // UTF-8).  The file holds what a parked conversation holds (conversation_file.hpp).  Answers: SAVED /
@@ -28237,53 +28299,7 @@ int main(int argc, char** argv) {
             // #879: an earlier window met non-finite logits.  The poison sits in a conversation's K/V and recurrent
             // state, so nothing that may hold it is continued: the live session, every checkpoint, every parked
             // conversation and every idle batch slot go, and this prompt is read from token 0 (resume == 0 below)
-            if (nan_flush) {
-                nan_flush = false;
-                if (nf_prompt_windows) {
-                    nf_prompt_windows = false;
-                    short_read_off_once = o.short_read > 0;
-                }
-                // #9854: clear all drafter state and live GPU session state on non-finite flush so
-                // zero poisoned recurrence / KV / drafter ring buffers can survive into subsequent requests.
-                df2.reset();
-                strata::core::session_zero(ss, g, nullptr, main_cs);
-                for (size_t i = 0; i < stages.size(); ++i) {
-                    const strata::core::OnDevice on(stages[i]->dev);
-                    strata::core::session_zero(stages[i]->ss, g, nullptr, stages[i]->stream);
-                }
-                sample_main_kv_stream(true);
-                const size_t n_checks = checks.size();
-                live_ok = false;
-                checks.clear();
-                tail_ckpt_len = -1;
-                const size_t n_parked = conversations.clear() + spill_clear();   // (the SSD tier's and the writer's too)
-                size_t n_slots = 0, n_running = 0;
-                for (size_t bi = 0; bi < bs.size(); ++bi) {
-                    BSlot& sl = bs[bi];
-                    if (sl.active) {   // a running slot finishes its reply, but is not kept as a cache after it
-                        sl.tainted = true;
-                        ++n_running;
-                        // STRATA_SLOT_CKPT_MOVE reads a running slot's checkpoints (and a finished one's: lent_slot):
-                        // they predate the flush, so they go now
-                        if (slot_ckpt_move_env()) {
-                            if (ckpt_pool.on())
-                                for (ConvCheckpoint& c : sl.checks) ckpt_pool.give(std::move(c));
-                            sl.checks.clear();
-                        }
-                    } else if (sl.cached) {
-                        sl.cached = false;
-                        sl.partial = false;
-                        sl.checks.clear();
-                        release_slot_shared_kv((int) bi);
-                        ++n_slots;
-                    }
-                }
-                std::fprintf(stderr, "strata serve: after non-finite logits (#879): dropped the live session, %zu "
-                                     "checkpoint%s, %zu parked conversation%s and %zu idle slot%s (%zu running slot%s "
-                                     "not kept after their reply); reading this prompt from token 0\n", n_checks,
-                             n_checks == 1 ? "" : "s", n_parked, n_parked == 1 ? "" : "s", n_slots,
-                             n_slots == 1 ? "" : "s", n_running, n_running == 1 ? "" : "s");
-            }
+            if (nan_flush) flush_nonfinite();
             int64_t resume = 0;
             bool from_live = false;
 #ifdef STRATA_WITH_LOOP
@@ -28784,6 +28800,11 @@ int main(int argc, char** argv) {
                         sp_entry->live.ids, sp_entry->live.imgs, sp_entry->checkpoints);
                     strata::core::SavedConversation image;
                     std::string why;
+                    double read_ms = 0.0;       // STRATA_SPILL_READ_ASYNC: the read itself, without the windows beside it
+                    bool set_aside = false;     // ... its image is not used, which says nothing against the file
+                    bool pipe_failed = false;
+                    bool read_beside = false;   // ... windows ran beside it: what this request chose before may be void
+                    bool stopped = false;       // ... a STOP came for this request (a GEN queued behind it clears stop_req)
                     try {
                         strata::core::SessionReadLimits limits;
                         const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
@@ -28872,11 +28893,142 @@ int main(int argc, char** argv) {
                             }
                             return true;
                         };
+                        // STRATA_SPILL_READ_ASYNC: the file is read and checked on a thread of its own, which makes no GPU
+                        // call, while this one keeps the slots decoding.  in_conc_prompt_read holds back every pin and unpin
+                        // meanwhile, in_prompt_read the adaptive tier and what a slot's end gives back.  The image is looked at
+                        // only once that thread has ended and the pipeline is empty.
+                        auto take_beside = [&]() -> bool {
+                            struct Reading {
+                                bool& prompt;
+                                bool& concurrent;
+                                ~Reading() { prompt = concurrent = false; }
+                            } reading{in_prompt_read, in_conc_prompt_read};
+                            std::optional<strata::core::SpillReader> reader;   // (goes first: joined before the flags fall)
+                            auto look_for_stop = [&] { stopped = stopped || stop_req.load() || in_shared->stops.load() != stops0; };
+                            const auto started = Clock::now();
+                            try {
+                                reader.emplace(spill, sp.serial, *spill_id, limits,
+                                               [] {
+                                                   strata::aux_cpus::pin_current_thread();
+                                                   if (!strata::aux_cpus::enabled()) (void) strata::aux_cpus::place_off_host();
+                                               },
+                                               [&] {
+                                                   { std::lock_guard<std::mutex> lk(in_mu); }   // (the loop below may be waiting on in_cv)
+                                                   in_cv.notify_all();
+                                               });
+                            } catch (const std::system_error&) {   // no thread: read here, as without the option
+                                return spill.take_serial(sp.serial, *spill_id, limits, image, why, &ram_short);
+                            }
+                            in_prompt_read = in_conc_prompt_read = read_beside = true;
+                            std::fprintf(stderr, "strata serve: SSD read beside the slots: start slot=%d serial=%llu tokens=%zu mib=%llu\n",
+                                         admit_slot, (unsigned long long) sp.serial, sp_tokens, (unsigned long long) (sp_bytes >> 20));
+                            // (an allocation that fails in a window must not reach the handler below with groups in flight)
+                            auto step = [&](bool drain) {
+                                try { return drain ? pipe_drain() : pump(true); } catch (const std::bad_alloc&) { return false; }
+                            };
+                            const int64_t rows0 = pipe_rows;
+                            int64_t rows_reading = 0;   // tokens the slots had made at the last look that still found the read running
+                            bool pump_ok = true;
+                            size_t seen = 0;
+                            uint64_t beat_at = 0;
+                            while (!reader->done()) {
+                                look_for_stop();
+                                if (!pump_ok || stopped) reader->cancel();
+                                // beaten here, not by the reader: a window that hangs is not hidden by a disk that moves
+                                if (const uint64_t at = reader->bytes_read(); at != beat_at) {
+                                    beat_at = at;
+                                    strata::core::progress_beat();
+                                }
+                                bool decoding = pipe_inflight();
+                                for (int gi = 0; gi < (int) pg.size() && !decoding; ++gi) {
+                                    decoding = group_active(gi);   // (a group at the end of its pinned cells waits for the read)
+                                    for (int t = 0; t < GS && decoding; ++t) decoding = !kv_host_short(gi * GS + t);
+                                }
+                                decoding = decoding && pump_ok;
+                                if (decoding) pump_ok = step(false);
+                                if (!reader->done()) rows_reading = pipe_rows - rows0;
+                                std::unique_lock<std::mutex> lk(in_mu);
+                                if (!decoding)   // nothing to pump: until the read ends or a line comes (a STOP only sets its flag)
+                                    in_cv.wait_for(lk, std::chrono::milliseconds(20),
+                                                   [&] { return reader->done() || in_lines.size() != seen; });
+                                for (auto it = in_lines.begin(); it != in_lines.end();) {   // a BSTOP ends its slot at its next window
+                                    if (it->rfind("BSTOP ", 0) == 0) {
+                                        const int b = std::atoi(it->c_str() + 6);
+                                        if (b >= 0 && b < (int) bs.size()) bs[(size_t) b].stop = true;
+                                        it = in_lines.erase(it);
+                                    } else {
+                                        ++it;
+                                    }
+                                }
+                                seen = in_lines.size();
+                            }
+                            auto& r = reader->join();
+                            in_conc_prompt_read = false;
+                            pump_ok = pump_ok && step(true);
+                            const auto drained = Clock::now();
+                            look_for_stop();
+                            // What the read was worth, on every way out: tokens_reading were out before it ended, tokens_drain
+                            // came from the windows it left in flight.  Times from its start.
+                            auto report = [&](const char* result) {
+                                auto at = [&](Clock::time_point t) { return std::chrono::duration<double, std::milli>(t - started).count(); };
+                                std::fprintf(stderr, "strata serve: SSD read beside the slots: end slot=%d serial=%llu result=%s read_end_ms=%.1f "
+                                                     "drain_end_ms=%.1f tokens_reading=%lld tokens_drain=%lld\n", admit_slot,
+                                             (unsigned long long) sp.serial, result, at(r.ended), at(drained), (long long) rows_reading,
+                                             (long long) (pipe_rows - rows0 - rows_reading));
+                            };
+                            if (!pump_ok) { pipe_failed = true; report("pipeline"); return false; }
+                            read_ms = r.ms;
+                            ram_short = r.ram_short;
+                            why = r.error;
+                            if (stopped) {   // (the request ends below)
+                                set_aside = true;
+                                report("cancel");
+                                return false;
+                            }
+                            if (nan_flush) {   // (cleared for this request: a slot met non-finite logits meanwhile, #879)
+                                set_aside = true;
+                                why = "a slot met non-finite logits while it was read";
+                                report("nonfinite");
+                                return false;
+                            }
+                            if (!r.ok) {
+                                if (why.empty()) why = "not enough RAM to read it";
+                                report(r.ram_short ? "ram" : "refused");
+                                return false;
+                            }
+                            if (kv_host_cells[0] < std::min<int64_t>(o.max_context, (int64_t) sp_tokens + 256) ||
+#ifdef STRATA_WITH_LOOP
+                                !strata::core::spill_read_current(spill, sp, r.image, ids, req_imgs, want_cvec, want_loop_key)) {
+#else
+                                !strata::core::spill_read_current(spill, sp, r.image, ids, req_imgs, want_cvec)) {
+#endif
+                                set_aside = true;
+                                why = "the SSD tier changed while it was read";
+                                report("changed");
+                                return false;
+                            }
+                            report("ok");
+                            image = std::move(r.image);
+                            return true;
+                        };
+                        // A window may end a slot and drop its checkpoints: not where this request points at one, nor where a
+                        // slot still reads its own turn, nor with pictures, a co-read or a lent output head.
+                        const bool beside = spill_read_async && split_spill && admit_slot >= 0 && batch_on() && !geni &&
+                                            req_imgs.empty() && co_set.empty() && slot_ck == nullptr && lent_slot < 0 &&
+                                            rd_ck_pending == 0 && !o.prefill_head_alias &&
+                                            std::none_of(bs.begin(), bs.end(), [](const BSlot& s) { return s.active && (s.rd_on || s.img); });
                         if (!ram_short && strata::core::conversation_session_read_limits(limits, active_ss(0), g,
                                 use_mtp && (stages.empty() || mtp_first) ? &active_mtp().kv_state() : nullptr,
                                 (uint64_t) o.max_context, (uint64_t) std::max(o.prompt_cache, 1), why) && stage_limits() &&
-                            spill.take_serial(sp.serial, *spill_id, limits, image, why, &ram_short))
+                            (beside ? take_beside()
+                                    : spill.take_serial(sp.serial, *spill_id, limits, image, why, &ram_short)))
                             from_ssd = true;
+                        else if (pipe_failed) {
+                            std::printf("ERR a pipelined batch window failed\n");
+                            std::fflush(stdout);
+                            return 1;
+                        } else if (set_aside)
+                            why += "; it is not used";
                         else if (!ram_short)
                             spill.drop_serial(sp.serial);   // (limits that cannot be formed: the entry cannot be read here either)
                         else if (spill.persistent() || split_spill)
@@ -28885,9 +29037,34 @@ int main(int argc, char** argv) {
                         why = "not enough RAM to read it";
                         if (!spill.persistent()) spill.drop_serial(sp.serial);   // (persistent: the file is intact, it stays)
                     }
+                    if (stopped) {
+                        // Stopped while it was read: it ends here, before anything is parked, taken or restored for it.  The
+                        // live session, the parked conversations and the slots stay as they are - unless a slot met non-finite
+                        // logits meanwhile: they go now, so that neither an idle write nor a stop can save them.
+                        std::fprintf(stderr, "strata serve: slot %d's request was stopped while its conversation was read from the SSD tier\n",
+                                     admit_slot);
+                        std::printf("DONE 0 %lld %.1f 0.0 cancel 0 0 0 0 0 0 0 0.0 0 0 chunk=0 experts_streamed=0\n", (long long) n,
+                                    std::chrono::duration<double, std::milli>(Clock::now() - r0).count());
+                        std::printf("BADM %d 0\n", admit_slot);
+                        std::fflush(stdout);
+                        if (nan_flush) flush_nonfinite("the next prompt is read from token 0");
+                        adm_drain_ms = 0.0;
+                        admit_slot = -1;
+                        continue;
+                    }
+                    if (read_beside && nan_flush) {
+                        // #879, as at the start of a request, only later: whatever this one chose until now may hold the
+                        // poison, so all of it goes and the prompt is read from token 0
+                        flush_nonfinite();
+                        resume = slot_tokens = 0;
+                        from_live = false;
+                        slot_source = -1;
+                        parked = {};
+                        taken = parked;
+                    }
                     if (from_ssd) {
                         std::lock_guard<std::mutex> lk(spill_cost_mu);
-                        spill_cost.saw_read(sp_bytes, std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+                        spill_cost.saw_read(sp_bytes, read_ms > 0.0 ? read_ms : std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
                         std::fprintf(stderr, "strata serve: conversation cache: read %zu tokens back from the SSD tier in %.1f ms "
                                              "(this prompt starts with %lld of them); on SSD %zu, %llu MiB\n", sp_tokens,
                                      std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), (long long) sp.tokens,
@@ -37063,6 +37240,8 @@ int main(int argc, char** argv) {
                                   std::memory_order_release);
             // the windows in flight land and their commits and draft chains finish: every slot is then exactly its tokens
             const bool settled = !piped || pipe_drain();
+            // (STRATA_SPILL_READ_ASYNC: a slot met non-finite logits and no request came to drop what may hold them, #879)
+            if (spill_read_async && nan_flush) flush_nonfinite("nothing of them is saved at this stop", false);
             const bool idle_ok = !spill_writer || spill_writer->wait_idle_until(at(kStopStartS));
             size_t lost = 0;   // evicted ones the writer still has or could not write
             if (spill_writer) {
