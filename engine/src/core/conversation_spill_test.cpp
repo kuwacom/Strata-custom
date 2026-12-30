@@ -1,5 +1,6 @@
 // The conversation cache's SSD tier: its folder per engine process and its budget (conversation_spill.hpp).  No GPU, no model.
 #include "strata/core/conversation_spill.hpp"
+#include "strata/core/split_spill_rules.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -320,6 +321,228 @@ int main() {
             check(t.open(proot, cap, e, nullptr, &A, &adopted) && adopted == 1 && !fs::exists(f0), "damage: a cut index file drops its entry");
         }
         fs::remove_all(proot, ec);
+    }
+    {   // --conversation-spill-split: both GPUs' stages of many conversations across restarts
+        constexpr int64_t kLayers = 40;
+        auto img = [](int32_t tag, int n_ids, int64_t cut) {
+            SavedConversation s;
+            s.geometry[1] = kLayers;
+            auto fill = [&](SavedConversation& x, uint8_t stage) {
+                for (int i = 0; i < n_ids; ++i) x.live.ids.push_back(tag + i);
+                x.live.gdn.assign(1 << 18, (uint8_t) (tag + stage));
+                ConversationCheckpoint c;
+                c.ids.assign(x.live.ids.begin(), x.live.ids.begin() + 2);
+                c.gdn.assign(1 << 17, (uint8_t) (tag + stage + 1));
+                x.checkpoints.push_back(std::move(c));
+                ConversationKv kv;
+                kv.format = 1; kv.cells = n_ids;
+                kv.k.resize(1 << 18);
+                kv.k.visit(0, kv.k.size(), [&](uint8_t* p, size_t n, size_t at) {
+                    for (size_t i = 0; i < n; ++i) p[i] = (uint8_t) ((at + i) * 31 + tag + stage);
+                    return true;
+                });
+                x.kv.push_back(std::move(kv));
+            };
+            fill(s, 0);
+            s.layer_hi = cut;
+            SavedConversation part;
+            part.geometry = s.geometry;
+            fill(part, 100);
+            part.layer_lo = cut; part.layer_hi = kLayers;
+            s.stage_images.push_back(std::move(part));
+            return s;
+        };
+        auto limits_for = [&](int64_t cut) {
+            const SavedConversation s = img(1, 4, cut);
+            SessionReadLimits l;
+            l.geometry = s.geometry;
+            l.layer_range = std::make_pair(int64_t(0), cut);
+            l.stage_limits.emplace_back();
+            l.stage_limits[0].geometry = s.geometry;
+            l.stage_limits[0].layer_range = std::make_pair(cut, kLayers);
+            return l;
+        };
+        auto kv_bytes = [](const SavedConversation& s) {
+            std::vector<uint8_t> v;
+            s.kv.at(0).k.visit(0, s.kv[0].k.size(), [&](const uint8_t* p, size_t n, size_t) { v.insert(v.end(), p, p + n); return true; });
+            return v;
+        };
+        auto equal = [&](const SavedConversation& a, const SavedConversation& b) {
+            if (a.stage_images.size() != 1 || b.stage_images.size() != 1) return false;
+            auto one = [&](const SavedConversation& x, const SavedConversation& y) {
+                return x.live.ids == y.live.ids && x.live.gdn == y.live.gdn && x.checkpoints.size() == y.checkpoints.size() &&
+                       x.checkpoints[0].ids == y.checkpoints[0].ids && x.checkpoints[0].gdn == y.checkpoints[0].gdn &&
+                       x.layer_lo == y.layer_lo && x.layer_hi == y.layer_hi && kv_bytes(x) == kv_bytes(y);
+            };
+            return one(a, b) && one(a.stage_images[0], b.stage_images[0]);
+        };
+        const fs::path d = fs::temp_directory_path() / ("strata-spill-split-" + std::to_string(std::random_device{}()));
+        const SessionFileIdentity id{71, 72, {"cuda:sm_86", "cuda:sm_86"}}, moved{71, 73, {"cuda:sm_86", "cuda:sm_86"}};
+        const uint64_t cap = uint64_t(40) << 20;
+        std::string e;
+        size_t adopted = 0;
+        SessionWriteOptions wo;
+        wo.min_free_bytes = 1;
+        wo.hold_free_bytes = true;
+        auto next = [](int32_t tag, int n) { std::vector<int32_t> v; for (int i = 0; i <= n; ++i) v.push_back(tag + i); return v; };
+        {
+            ConversationSpill s;
+            check(s.open(d, cap, e, nullptr, &id, &adopted), "split: the tier opens");
+            BackgroundWriter<SavedConversation> w([&](const SavedConversation& x) -> uint64_t {
+                uint64_t serial = 0;
+                std::string why;
+                return s.put(x, id, why, &serial, wo) ? serial : 0;
+            });
+            for (int c = 0; c < 8; ++c) w.push(img(1000 * (c + 1), 5, 21));
+            w.wait_idle();
+            check(s.size() == 8, "split: eight conversations written by the background writer");
+        }
+        {
+            ConversationSpill s;
+            check(s.open(d, cap, e, nullptr, &id, &adopted) && adopted == 8, "split: a restart adopts them all");
+            bool all = true;
+            for (int c = 7; c >= 0; --c) {   // (another order than they were written in)
+                const auto m = s.best(next(1000 * (c + 1), 5), {}, true);
+                SavedConversation back;
+                all = all && m.tokens == 5 && m.live && s.take_serial(m.serial, id, limits_for(21), back, e) &&
+                      equal(back, img(1000 * (c + 1), 5, 21));
+            }
+            check(all && s.size() == 8, "split: every conversation comes back with both stages, byte for byte");
+            // a reader with another cut refuses the entry; it is dropped and the prompt is read again
+            const auto m = s.best(next(1000, 5), {}, true);
+            SavedConversation back;
+            check(!s.take_serial(m.serial, id, limits_for(20), back, e) && back.live.ids.empty() && s.size() == 7, "split: another cut is refused");
+            // the index of one conversation over the payload of another: valid files, wrong pair
+            const auto m2 = s.best(next(2000, 5), {}, true), m3 = s.best(next(3000, 5), {}, true);
+            const fs::path f2 = s.find(m2.serial)->file, f3 = s.find(m3.serial)->file;
+            fs::copy_file(f3, f2, fs::copy_options::overwrite_existing, ec);
+            check(!s.take_serial(m2.serial, id, limits_for(21), back, e) && back.live.ids.empty() && !s.find(m2.serial) &&
+                  e.find("index") != std::string::npos, "split: a payload its index does not describe is refused");
+            // a damaged second stage
+            const auto m4 = s.best(next(4000, 5), {}, true);
+            const fs::path f4 = s.find(m4.serial)->file;
+            { std::fstream io(f4, std::ios::in | std::ios::out | std::ios::binary); io.seekp((std::streamoff) (fs::file_size(f4) - 1000)); io.put('\x7f'); }
+            check(!s.take_serial(m4.serial, id, limits_for(21), back, e) && !s.find(m4.serial), "split: a damaged second stage is refused");
+            // a read refused for RAM keeps the entry
+            auto tight = limits_for(21);
+            tight.admit = [](uint64_t, std::string& w) { w = "short"; return false; };
+            bool ram_short = false;
+            check(!s.take_serial(m3.serial, id, tight, back, e, &ram_short) && ram_short && s.find(m3.serial), "split: RAM refusal keeps the entry");
+            // the reserve: nothing is written, nothing is left, and the older copy of the conversation stays
+            const size_t before = s.size();
+            auto full = wo;
+            full.fault = [](const char* step) { return std::string(step) == "reserve" ? ENOSPC : 0; };
+            check(!s.put(img(3000, 9, 21), id, e, nullptr, full) && s.size() == before && s.find(m3.serial) && s.budget().reserved == 0,
+                  "split: the disk reserve refuses the write and the older copy stays");
+            check(s.put(img(3000, 9, 21), id, e, nullptr, wo) && s.size() == before && !s.find(m3.serial), "split: the grown one replaces it once written");
+            // a stage missing from the image is never written
+            SavedConversation half = img(9000, 5, 21);
+            half.stage_images[0].kv.clear();
+            half.stage_images[0].layer_hi = 30;
+            check(!s.put(half, id, e, nullptr, wo) && s.size() == before, "split: an incomplete image is refused");
+            uint64_t on_disk = 0;
+            for (const auto& f : fs::directory_iterator(s.dir())) {
+                on_disk += fs::file_size(f.path(), ec);
+                check(f.path().extension() == ".session" || f.path().extension() == ".meta" || f.path().filename() == ".lock", "split: no temporary left");
+            }
+            check(on_disk <= cap, "split: the folder stays under the cap");
+        }
+        {   // the least recently used goes at a small cap
+            ConversationSpill s;
+            check(s.open(d, uint64_t(7) << 20, e, nullptr, &id, &adopted), "split: a smaller cap");
+            for (int c = 20; c < 30; ++c) check(s.put(img(1000 * c, 5, 21), id, e, nullptr, wo) && s.bytes() <= s.budget().cap, "split: LRU under the cap");
+            check(s.best(next(29000, 5), {}, true).tokens == 5 && s.best(next(20000, 5), {}, true).tokens == 0, "split: the oldest went");
+        }
+        {   // another split (its layer ends are in the configuration) adopts nothing
+            ConversationSpill s;
+            check(s.open(d, cap, e, nullptr, &moved, &adopted) && adopted == 0 && s.size() == 0, "split: another layout adopts nothing");
+        }
+        fs::remove_all(d, ec);
+        {   // room: an older copy stays until its successor is published, others go only when that is enough
+            constexpr uint64_t MiB = uint64_t(1) << 20;
+            ConversationSpill s;
+            check(s.open(d, 8 * MiB, e, nullptr, &id, &adopted), "room: opens");
+            auto disk = wo;   // a disk of our own: `disk_free` bytes free, the reserve `floor`
+            uint64_t disk_free = 1000 * MiB;
+            disk.free_bytes = [&] { return disk_free; };
+            disk.min_free_bytes = 50 * MiB;
+            auto has = [&](int32_t tag, int n) { return s.best(next(tag, n), {}, true).tokens == n; };
+            for (int32_t tag : {1000, 2000, 3000}) check(s.put(img(tag, 5, 21), id, e, nullptr, disk), "room: three written");
+            const uint64_t need = (uint64_t) img(1000, 5, 21).bytes() + MiB;
+            // an index file is counted, and the estimate is no less than the file
+            {
+                const auto en = s.entry(0);
+                const uint64_t meta = fs::file_size(fs::path(en.file).replace_extension(".meta"), ec);
+                const SavedConversation i5 = img(1000, 5, 21);
+                const uint64_t est = ConversationSpill::index_bytes(i5.live.ids, i5.live.imgs, i5.checkpoints);
+                check(est >= meta && est < meta + 8192 && ConversationSpill::put_ram_bytes(est) >= 16 * MiB + 2 * est, "room: the index is counted");
+            }
+            const uint64_t t0 = s.clock();
+            // the disk is short by more than everything the tier could give: nothing goes
+            disk_free = 50 * MiB;
+            disk.min_free_bytes = 200 * MiB;
+            check(!s.put(img(4000, 5, 21), id, e, nullptr, disk) && s.size() == 3 && e.find("no room") != std::string::npos, "room: hopeless, nothing evicted");
+            // short by one entry: the least recently used goes, no more
+            disk.min_free_bytes = 50 * MiB;
+            disk_free = 50 * MiB + need;
+            check(s.put(img(4000, 5, 21), id, e, nullptr, disk) && s.size() == 3 && !has(1000, 5) && has(2000, 5) && has(3000, 5), "room: one goes for the reserve");
+            // a write that fails after its room was made leaves the older copy of its conversation
+            disk_free = 1000 * MiB;
+            auto broken = disk;
+            broken.fault = [](const char* step) { return std::string(step) == "file_flush" ? EIO : 0; };
+            check(!s.put(img(2000, 9, 21), id, e, nullptr, broken) && has(2000, 5) && s.budget().reserved == 0, "room: a failed successor, the older stays");
+            // ... also when only that older copy could give the room: it is not given up for an unwritten file
+            while (s.size() > 1) for (size_t i = 0; i < s.size(); ++i) if (s.entry(i).live.ids[0] != 2000) { s.drop(i); break; }
+            disk_free = 50 * MiB + need / 2;
+            check(!s.put(img(2000, 9, 21), id, e, nullptr, disk) && has(2000, 5) && e.find("older copy") != std::string::npos, "room: the older copy is no victim");
+            disk_free = 1000 * MiB;
+            check(s.put(img(2000, 9, 21), id, e, nullptr, disk) && s.size() == 1 && s.best(next(2000, 9), {}, true).tokens == 9, "room: published, then the older goes");
+            // a write given up at its deadline: nothing published, the older copy stays
+            auto late = disk;
+            int asked = 0;
+            late.cancel = [&] { return ++asked >= 1; };
+            check(!s.put(img(2000, 12, 21), id, e, nullptr, late) && asked == 1 && s.best(next(2000, 12), {}, true).tokens == 9 && s.size() == 1, "cancel: the older copy stays");
+            // a pass never evicts what it wrote: five fit under the cap, the sixth is refused and the five stay
+            check(s.clock() > t0, "clock: runs");
+            while (s.size() > 0) s.drop(0);
+            check(s.put(img(5000, 5, 21), id, e, nullptr, disk), "pass: an old one");
+            const uint64_t pass = s.clock();
+            int wrote = 0;
+            for (int32_t tag : {6000, 7000, 8000, 9000, 10000, 11000}) wrote += s.put(img(tag, 5, 21), id, e, nullptr, disk, pass) ? 1 : 0;
+            check(wrote == 5 && has(6000, 5) && has(7000, 5) && has(8000, 5) && has(9000, 5) && has(10000, 5) && !has(5000, 5) && !has(11000, 5), "pass: no rewrite circle");
+            const auto h = img(6000, 5, 21);
+            check(s.holds(h.live.ids, {}, true) && s.holds({6000, 6001}, {}, true) && !s.holds(h.live.ids, {}, false) && !s.holds(next(6000, 5), {}, true),
+                  "holds: the tokens or a continuation, same steering");
+            check(!s.put(img(1, 5, 21), id, e, nullptr, disk, 0) && s.size() == 5, "pass: everything protected, nothing goes");
+            SavedConversation big = img(1, 5, 21);
+            big.live.gdn.resize(9 << 20);
+            check(!s.put(big, id, e, nullptr, disk) && s.size() == 5, "room: larger than the tier, nothing goes");
+        }
+        fs::remove_all(d, ec);
+    }
+    {   // the rules of a slot's end and of the stop
+        check(split_slot_whole(100, 5, 3, 3, 1000, true), "slot: every committed row emitted");
+        check(!split_slot_whole(100, 5, 3, 2, 1000, true), "slot: a reply that ends inside its window is not whole");
+        check(split_slot_whole(993, 5, 5, 5, 1000, true) && !split_slot_whole(994, 5, 5, 5, 1000, true) && split_slot_whole(994, 5, 5, 5, 1000, false),
+              "slot: at the context's end the draft layer cannot finish");
+        double t = 0;
+        std::vector<std::string> log;
+        auto run = [&](size_t parked, size_t fresh, double each) {
+            t = 0;
+            log.clear();
+            return spill_stop_pass(parked, fresh, 5.0, 12.0, [&] { return t; },
+                                   [&](size_t i) { log.push_back("p" + std::to_string(i)); t += each; return i != 1; },
+                                   [&] { log.push_back("|"); },
+                                   [&](size_t i) { log.push_back("c" + std::to_string(i)); t += each; return true; });
+        };
+        auto r = run(3, 5, 0.1);
+        check(log == std::vector<std::string>({"p0", "p1", "p2", "|", "c0", "c1", "c2", "c3", "c4"}) && r.saved == 7 && r.unsaved == 1, "stop: each once");
+        r = run(4, 2, 3.0);   // slow: two parked, the newest, then the time is over
+        check(log == std::vector<std::string>({"p0", "p1", "|", "c0", "c1"}) && r.saved == 3 && r.unsaved == 3, "stop: the newest before the rest, the others counted");
+        r = run(4, 1, 2.6);
+        check(log == std::vector<std::string>({"p0", "p1", "|", "c0", "p3", "p2"}) && r.saved == 4 && r.unsaved == 1, "stop: what time is left, newest first");
+        r = run(0, 0, 1.0);
+        check(r.saved == 0 && r.unsaved == 0, "stop: nothing to do");
     }
     fs::remove_all(root, ec);
     {

@@ -66,6 +66,12 @@ public:
     /// that baseline (so smaller 256-expert q4_lite packs are not over-reserved).
     static int64_t reserve_mib(const std::string& rt_dir, int64_t base_mib = 1000);
     bool native_experts() const { return native_experts_; }
+#if defined(STRATA_HAVE_Q4S)
+    /// The .strata file the routed experts were read from (experts.txt format q4s; empty: none), as it was opened.
+    const std::string& external_expert_file() const { return external_expert_file_; }
+#endif
+    /// --mtp-q4 all / proj as loaded: this drafter's K/V comes from the Q4_0 projections, not the pack's Q8_0.
+    bool q4_projections() const { return dense4_ != nullptr; }
     int expert_gu_type() const { return expert_layout_.gu_type; }
     int expert_d_type() const { return expert_layout_.d_type; }
     /// The prompt's length: prefill() skips the cells the attention window can never reach again.
@@ -286,6 +292,11 @@ public:
         const int64_t w = (window_ > 0 && prompt_len_ > 0) ? prompt_len_ - window_ - 64 : 0;
         return std::max<int64_t>(w, cell_floor_);
     }
+    /// The first cell a prompt pass builds: first_needed(), or with keep_every_cell the first real one.
+    int64_t first_built() const { return every_cell_ ? cell_floor_ : first_needed(); }
+    /// --conversation-spill-split: a prompt pass builds the cells its own window cannot reach as well.  A saved conversation can
+    /// be resumed far before its end, where the window reaches cells that the longer prompt had no use for.
+    void keep_every_cell(bool on) { every_cell_ = on; }
     /// The cells the draft layer attends to (0 = every cell), as load() settled it.
     int64_t window() const { return window_; }
     /// KVA: call before load().  The draft layer's attention then reads its cell range through a floor, which stays 0
@@ -439,6 +450,7 @@ private:
     bool native_experts_ = false;
 #if defined(STRATA_HAVE_Q4S)
     bool q4s_experts_ = false;
+    std::string external_expert_file_;
 #endif
     strata::kernels::NativeExpertLayout expert_layout_{};
     uint64_t expert_blob_bytes_ = 0;
@@ -486,6 +498,7 @@ private:
     int mtp_sparse_k_ = 256;
     int mtp_local_win_ = 256;
     int64_t prompt_len_ = 0;
+    bool every_cell_ = false;   // keep_every_cell
     const int32_t* rr_res_ = nullptr;
     float rr_margin_ = 0.0f;
     int rr_lo_ = 6, rr_hi_ = 9;

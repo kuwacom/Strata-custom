@@ -923,6 +923,7 @@ system prompt with a billing header that changes on every request; the server pi
 | `--conversation-cache-rewind-keep N` (opt-in) | When a request continues this conversation and at most N of the engine's newest tokens lie past the point where it resumes (for example, the reasoning that a client strips and does not send back), the conversation is not parked. The follow-up then reads only its new tokens instead of first copying the conversation's whole K/V cache. Those N tokens are read again only if that earlier branch is used again. A request that shares only a small part of the conversation (for example only the system prompt) is parked as before. Default `0` parks as before. |
 | `--conversation-spill-persist` (opt-in) | Keep the SSD tier of the conversation cache across engine restarts and reboots. The tier then lives in `<data>/conversation-spill/fp-<model fingerprint>/`; at start the entries written by the same model and settings are adopted and found by token prefix like spills of the current run (a resumed session reads its tokens back from the SSD instead of prefilling them), and the folders of other models are removed. A second engine of the same model uses its own per-process folder. Entries have no time limit: one goes only when the size cap needs room (least recently used, read or written, first) or when a longer spill of the same conversation replaces it. Reading an entry leaves it on disk. Default off: a per-process folder removed when the engine ends. |
 | `--conversation-spill-idle-s N` (with `--conversation-spill-persist`) | What reaches the persistent SSD tier besides RAM evictions. After N seconds without a request (default `20`) the running conversation and then the parked ones the tier does not hold yet are written, one per wait (the running one as a snapshot held only for the write, again only after it has changed); a graceful stop (QUIT, or the server closing stdin) writes the rest, bounded to 12 s; and a snapshot larger than the RAM budget, or one physical RAM cannot take, is written to the tier at once instead of being dropped. So a conversation survives a restart, an idle unload or a reboot even when RAM never evicted it. `0` turns the idle writes off; the other two stay. Without `--conversation-spill-persist` nothing changes. |
+| `--conversation-spill-split` (opt-in) | The SSD tier with `--layer-split` too: one file holds every stage's K/V, running state and checkpoints, and is read back only by the same model, layer ranges, device architectures and settings; anything else, or a damaged file, is refused and the prompt is read again. `--session-min-free-mib` is also held during each write, and the whole `--conversation-cache-min-free-mib` stays free of a snapshot, a read and the K/V it pins (what does not fit is read again as a prompt). An older copy of a conversation stays until the longer one is written. A graceful stop also writes what the batch slots hold, each conversation once within 12 s, and logs how many were not saved. Use fixed layer numbers, not `auto`. Conversations with pictures stay in RAM, and it does not run with DFlash2, a Loop adapter, `--pipeline-windows`, `--mtp-q4` beside batch slots or the `STRATA_CKPT_ASYNC` / `STRATA_PARK_ASYNC` / `STRATA_PARK_VRAM_MIB` copies. Default off: a split parks in RAM only. |
 | `--conversation-cache-min-free-mib N` | RAM floor, default 2560. Parking and session files are skipped when less than the snapshot plus the floor is available. |
 | `--memory-limit-mib N` (or `STRATA_MEMORY_LIMIT_MIB`) | Total RAM this engine's container may use, for when a container cannot see its own limit. Config `args`: `"--memory-limit-mib", "102400"`. `0` = none. |
 
@@ -974,6 +975,34 @@ host-backed K/V pool. Borrowed prefixes, session file restores, SSD returns, lay
 unverified mappings, asynchronous snapshots and diagnostic captures use the original path. The exchange also falls back
 if the image and working block cannot fit without an eviction. The block is temporary; it is not a limit on the engine's
 total host RAM.
+
+### Less pinned RAM and an SSD tier on a layer split (opt-in)
+
+All of this is off by default, and each part works without the others unless the table says so. The `STRATA_KV_HOST_*` switches are
+for Linux, and the Intel engine has none of the four. Run so far only with CUDA, two cards and Qwen4-35B-A3B. The published 0.2.44
+packages have only `STRATA_KV_HOST_LAZY` and `STRATA_KV_HOST_SHRINK`; the rest needs a build of this source.
+
+| Setting | Effect | Needs |
+| --- | --- | --- |
+| `STRATA_KV_HOST_LAZY=1` | The K/V that streams from RAM is pinned as conversations grow, not for the whole context at the start. | K/V streaming |
+| `STRATA_KV_HOST_LAZY_SLOTS=1` | The main session and each batch slot grow on their own, so one long conversation does not grow the others. A request that finds no RAM is refused; the engine goes on. | `STRATA_KV_HOST_LAZY=1`, a layer split, `--batch-groups` 2 or more, `--batch-mtp`; not with `--kv-grow` or the shared K/V pool |
+| `STRATA_KV_HOST_SHRINK=1` | RAM past what the conversations need goes back between requests. | `STRATA_KV_HOST_LAZY=1`; with batch slots also `STRATA_KV_HOST_LAZY_SLOTS=1` |
+| `--conversation-spill-split` | The SSD tier of the conversation cache with a layer split (its row in the table above has the limits). | the conversation cache, fixed `--layer-split` numbers, a data folder or `--conversation-spill-dir` |
+
+```sh
+strata launch --gpu 0,1 --parallel 4 --set layer-split=K \
+  --set STRATA_KV_HOST_LAZY=1 --set STRATA_KV_HOST_LAZY_SLOTS=1 --set STRATA_KV_HOST_SHRINK=1 \
+  --set conversation-spill-split=on --set conversation-spill-persist=on --set conversation-spill-mib=16384
+```
+
+`K` is the first layer of the second card. The engine log confirms each part: `each session's host K/V grows on its own`, and
+`SSD tier in ...` or `no SSD tier: <reason>`. An SSD file holds the whole conversation; while a longer copy is written the older one
+stays, so leave room for both. At a stop, a write that still runs after 16 s is given up and that conversation is read again as a
+prompt next time.
+
+`STRATA_PROMPT_ENCODER_MIB=N` limits the prompts the server keeps to tokenize a next turn faster (approximate size; the oldest go
+first; unset, empty or `0`: only their number is limited). It does not touch the engine's conversations. The server reads it, not
+the engine, so set it in the environment of `strata launch` or of the container; `--set` does not reach it.
 
 ### Session files (disk)
 

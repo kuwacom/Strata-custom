@@ -31,7 +31,7 @@ int g_fail = 0;
 struct Ledger {
     uint64_t pg = sc::kv_lazy_page_size();
     std::map<uintptr_t, uintptr_t> regs;   // begin -> end
-    int pins = 0, unpins = 0, fail_at = -1;
+    int pins = 0, unpins = 0, fail_at = -1, fail_unpin_at = -1;
     bool pin(uint8_t* p, uint64_t n) {
         const int k = pins++;
         if (k == fail_at) return false;
@@ -51,15 +51,16 @@ struct Ledger {
         regs[b] = e;
         return true;
     }
-    void unpin(uint8_t* p, uint64_t n) {
-        ++unpins;
+    bool unpin(uint8_t* p, uint64_t n) {
+        if (unpins++ == fail_unpin_at) return false;
         auto it = regs.find(reinterpret_cast<uintptr_t>(p));
         if (it == regs.end() || it->second != reinterpret_cast<uintptr_t>(p) + static_cast<uintptr_t>(n)) {
             std::fprintf(stderr, "kv_lazy_test: unregister of unknown registration\n");
             ++g_fail;
-            return;
+            return true;
         }
         regs.erase(it);
+        return true;
     }
 };
 
@@ -239,7 +240,7 @@ void test_non_step_multiple_pages(std::vector<Reservation>& owned) {
     // the partial tail page so zero resident pages leak.
     Ledger g;
     auto pin = [&](uint8_t* p, uint64_t n) { return g.pin(p, n); };
-    auto unpin = [&](uint8_t* p, uint64_t n) { g.unpin(p, n); };
+    auto unpin = [&](uint8_t* p, uint64_t n) { return g.unpin(p, n); };
 
     sc::KvLazy l = make_copy(owned, 2503);
     const int64_t first = sc::kv_lazy_blocks(l, sc::kKvLazyFirstCells);
@@ -269,7 +270,7 @@ int main() {
 
     Ledger g;
     auto pin = [&](uint8_t* p, uint64_t n) { return g.pin(p, n); };
-    auto unpin = [&](uint8_t* p, uint64_t n) { g.unpin(p, n); };
+    auto unpin = [&](uint8_t* p, uint64_t n) { return g.unpin(p, n); };
 
     sc::KvLazy l = make_copy(owned);
     const int64_t step = sc::kv_lazy_step(l);
@@ -336,11 +337,26 @@ int main() {
     CHECK(bytes_are(l, cut2, target_keep, true));
     CHECK(bytes_are(l, target_keep, new_end, false));
 
+    // What a restore adds is known before it pins (--conversation-spill-split).
+    {
+        Ledger gg;
+        auto gpin = [&](uint8_t* p, uint64_t n) { return gg.pin(p, n); };
+        auto gunpin = [&](uint8_t* p, uint64_t n) { return gg.unpin(p, n); };
+        auto total = [&] { uint64_t n = 0; for (const auto& r : gg.regs) n += r.second - r.first; return n; };
+        sc::KvLazy l = make_copy(owned);
+        for (const int64_t cells : {int64_t(1), sc::kKvLazyFirstCells, int64_t(30000), int64_t(30000), int64_t(20000), int64_t(1) << 40}) {
+            const uint64_t before = total(), grow = sc::kv_lazy_grow_bytes(l, cells);
+            CHECK(sc::kv_lazy_pin(l, cells, gpin, gunpin) && total() - before == grow);
+            CHECK(sc::kv_lazy_grow_bytes(l, cells) == 0);
+        }
+        CHECK(sc::kv_lazy_grow_bytes(sc::KvLazy{}, 1000) == 0);
+    }
+
     // Remapping held/mlocked pages reclaims them cleanly (simulating ROCm KFD SVM retention across MADV_DONTNEED).
     {
         Ledger mg;
         auto mpin = [&](uint8_t* p, uint64_t n) { return mg.pin(p, n); };
-        auto munpin = [&](uint8_t* p, uint64_t n) { mg.unpin(p, n); };
+        auto munpin = [&](uint8_t* p, uint64_t n) { return mg.unpin(p, n); };
         sc::KvLazy m = make_copy(owned);
         CHECK(sc::kv_lazy_pin(m, 200000, mpin, munpin));
         fill(m, 0, m.done);
@@ -354,6 +370,103 @@ int main() {
                 CHECK(resident(m, cut, end) == 0 && bytes_are(m, 0, cut, true) && bytes_are(m, cut, end, false));
             }
         }
+    }
+
+    // STRATA_KV_HOST_LAZY_SLOTS: two sessions of two copies each grow, shrink and fail on their own.
+    {
+        Ledger sg;
+        auto spin = [&](uint8_t* p, uint64_t n) { return sg.pin(p, n); };
+        auto sunpin = [&](uint8_t* p, uint64_t n) { return sg.unpin(p, n); };
+        std::vector<sc::KvLazy> all;
+        for (int i = 0; i < 4; ++i) all.push_back(make_copy(owned));
+        const std::vector<sc::KvLazy*> s0{&all[0], &all[2]}, s1{&all[1], &all[3]};
+        auto regs = [&] { size_t n = 0; for (const auto& c : all) n += c.ends.size() * c.arrays.size(); return n; };
+        CHECK(sc::kv_lazy_pin_group(s0, sc::kKvLazyFirstCells, spin, sunpin));
+        CHECK(sc::kv_lazy_pin_group(s1, sc::kKvLazyFirstCells, spin, sunpin));
+        CHECK(sg.regs.size() == regs());
+        fill(all[1], 0, first);
+
+        // A long session leaves the short one at its first cells; one cell past the end takes exactly one step more.
+        CHECK(sc::kv_lazy_pin_group(s0, 200000, spin, sunpin));
+        CHECK(all[0].done == sc::kv_lazy_blocks(all[0], 200000) && all[2].done == all[0].done);
+        CHECK(all[1].done == first && all[3].done == first && sg.regs.size() == regs());
+        CHECK(sc::kv_lazy_pin_group(s1, first * all[1].page_cells, spin, sunpin) && all[1].done == first);
+        CHECK(sc::kv_lazy_pin_group(s1, first * all[1].page_cells + 1, spin, sunpin) && all[1].done == first + step);
+        int64_t prev = 0;
+        for (const int64_t e : all[0].ends) {
+            CHECK((e - prev) * all[0].page_cells <= sc::kKvLazyChunkCells);
+            prev = e;
+        }
+
+        // A refusal in the second copy, after a chunk of it was taken, undoes both; the other session is untouched.
+        const int64_t was = all[1].done;
+        const int64_t chunks = (150000 - was * all[1].page_cells + sc::kKvLazyChunkCells - 1) / sc::kKvLazyChunkCells;
+        const int narr = static_cast<int>(all[1].arrays.size());
+        const int64_t s0_done = all[0].done;
+        sg.fail_at = sg.pins + static_cast<int>(chunks) * narr + narr + 1;
+        CHECK(!sc::kv_lazy_pin_group(s1, 150000, spin, sunpin));
+        CHECK(all[1].done == was && all[3].done == was && all[0].done == s0_done && sg.regs.size() == regs());
+        CHECK(bytes_are(all[1], 0, first, true));
+        CHECK(sc::kv_lazy_pin_group(s1, 150000, spin, sunpin) && all[3].done == sc::kv_lazy_blocks(all[3], 150000));
+
+        // Shrink: whole registrations only, no pin; the kept cells keep their bytes, the rest reads zero when grown again.
+        fill(all[1], 0, all[1].done);
+        const int64_t end = all[1].done, cut = all[1].ends[1];
+        const int pins2 = sg.pins;
+        CHECK(sc::kv_lazy_drop_tail(all[1], cut - 1, sunpin) == end - cut && all[1].done == cut && sg.pins == pins2);
+        CHECK(sg.regs.size() == regs() && resident(all[1], cut, end) == 0 && bytes_are(all[1], 0, cut, true));
+        CHECK(sc::kv_lazy_drop_tail(all[1], cut, sunpin) == 0);
+        CHECK(sc::kv_lazy_pin_group(s1, 150000, spin, sunpin) && all[1].done == end && sg.regs.size() == regs());
+        CHECK(bytes_are(all[1], 0, cut, true) && bytes_are(all[1], cut, end, false));
+        CHECK(sc::kv_lazy_pin_group(s1, std::numeric_limits<int64_t>::max(), spin, sunpin) && all[1].done == all[1].pages);
+        CHECK(sc::kv_lazy_pin_group({}, 1000, spin, sunpin));
+        CHECK(all[0].done == s0_done);
+    }
+
+    // A refused unregistration: the range stays on record, no page is remapped, and nothing is pinned or dropped after it.
+    for (int mode = 0; mode < 5; ++mode) {
+        Ledger ug;
+        auto upin = [&](uint8_t* p, uint64_t n) { return ug.pin(p, n); };
+        auto uunpin = [&](uint8_t* p, uint64_t n) { return ug.unpin(p, n); };
+        std::vector<sc::KvLazy> c;
+        for (int i = 0; i < 2; ++i) c.push_back(make_copy(owned));
+        const std::vector<sc::KvLazy*> s{&c[0], &c[1]};
+        CHECK(sc::kv_lazy_pin_group(s, 200000, upin, uunpin));
+        fill(c[0], 0, c[0].done);
+        fill(c[1], 0, c[1].done);
+        const int64_t end = c[0].done;
+        const int narr = static_cast<int>(c[0].arrays.size());
+        if (mode == 0) {   // the second registration of a tail, on its second array
+            ug.fail_unpin_at = ug.unpins + narr + 1;
+            CHECK(sc::kv_lazy_drop_tail(c[0], first, uunpin) == -1);
+            CHECK(c[0].done < end && c[0].ends.back() == c[0].done);
+        } else if (mode == 1) {   // the global shrink
+            ug.fail_unpin_at = ug.unpins + 1;
+            CHECK(sc::kv_lazy_shrink(c[0], sc::kKvLazyFirstCells, upin, uunpin) == -1);
+        } else if (mode == 2) {   // the teardown
+            ug.fail_unpin_at = ug.unpins + 1;
+            CHECK(!sc::kv_lazy_unpin_all(c[0], uunpin) && c[0].done == end);
+        } else {   // undoing a growth: inside the refused step (3), or in the steps before it (4)
+            ug.fail_at = ug.pins + (mode == 3 ? 1 : narr);
+            ug.fail_unpin_at = ug.unpins;
+            CHECK(!sc::kv_lazy_pin_group(s, 300000, upin, uunpin));
+        }
+        CHECK(c[0].unpin_failed && !c[1].unpin_failed && c[1].done == end);
+        CHECK(bytes_are(c[0], 0, end, true) && bytes_are(c[1], 0, end, true));
+        const int p0 = ug.pins, u0 = ug.unpins;
+        CHECK(!sc::kv_lazy_pin(c[0], 1000000, upin, uunpin) && sc::kv_lazy_drop_tail(c[0], first, uunpin) == -1);
+        CHECK(sc::kv_lazy_shrink(c[0], 1, upin, uunpin) == -1 && !sc::kv_lazy_unpin_all(c[0], uunpin));
+        CHECK(ug.pins == p0 && ug.unpins == u0);
+    }
+
+    // The conversations dropped for RAM: none when all are not enough, and none that is not needed.
+    {
+        using V = std::vector<size_t>;
+        CHECK(!sc::kv_lazy_victims({5, 5}, 11) && !sc::kv_lazy_victims({}, 1));
+        CHECK(sc::kv_lazy_victims({5, 5}, 0)->empty());
+        CHECK(*sc::kv_lazy_victims({5, 5, 5}, 6) == (V{0, 1}));
+        CHECK(*sc::kv_lazy_victims({1, 0, 1, 10}, 10) == (V{3}));
+        CHECK(*sc::kv_lazy_victims({4, 1, 10}, 12) == (V{0, 2}));
     }
 
     // Degenerate empty state refuses pin cleanly without dividing by zero.

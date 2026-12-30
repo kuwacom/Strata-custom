@@ -5,11 +5,13 @@ are those of a full encode, and a turn reuses the previous one's.
 """
 from __future__ import annotations
 
+import os
 import random
 import re
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -77,6 +79,72 @@ class Units(unittest.TestCase):
         # the same text with the quoted </think> no longer plain: nothing before it may be reused past its start
         self.assertEqual(enc.encode(more, ()), tok.encode(more, True, ()))
         self.assertLessEqual(enc.last_reused, plain[0][0])
+
+
+class Budget(unittest.TestCase):
+    def chat(self, name, n=200):
+        return f"<|im_start|>user\n{name} " + "é你😀 é " * n + "<|im_end|>\n<|im_start|>assistant\n" + "answer " * 4
+
+    def size(self, text):
+        enc = PromptEncoder(ByteTokenizer())
+        enc.encode(text)
+        return enc.entry_bytes(enc.entries[0])
+
+    def test_the_oldest_goes_first_and_a_revisit_is_a_full_encode(self):
+        tok = ByteTokenizer()
+        a, b, c = map(self.chat, "abc")
+        enc = PromptEncoder(tok, max_bytes=self.size(a) * 5 // 2)          # room for two
+        for text in (a, b, c):
+            self.assertEqual(enc.encode(text), tok.encode(text, True))
+        self.assertEqual([e[0] for e in enc.entries], [c, b])
+        self.assertLessEqual(sum(map(enc.entry_bytes, enc.entries)), enc.max_bytes)
+        enc.encode(b + "more<|im_end|>\n", store=False)
+        self.assertGreater(enc.last_reused, len(b) // 2)
+        self.assertEqual(enc.encode(a + "more<|im_end|>\n"), tok.encode(a + "more<|im_end|>\n", True))
+        self.assertLess(enc.last_reused, len(a) // 2)
+
+    def test_a_prompt_over_the_budget_is_not_kept(self):
+        tok = ByteTokenizer()
+        a, b = self.chat("a"), self.chat("b")
+        enc = PromptEncoder(tok, max_bytes=self.size(a) * 5 // 2)
+        enc.encode(a)
+        enc.encode(b)
+        big = a + self.chat("big", 2000)
+        ids = enc.encode(big)
+        self.assertEqual(ids, tok.encode(big, True))
+        self.assertEqual([e[0] for e in enc.entries], [b, a])               # the one it continues stays too
+        enc.forget(ids)
+        self.assertEqual(len(enc.entries), 2)
+        enc.forget(tok.encode(a, True))
+        self.assertEqual([e[0] for e in enc.entries], [b])
+
+    def test_random_turns_under_a_budget(self):
+        tok = ThinkTokenizer()
+        rng = random.Random(11)
+        enc = PromptEncoder(tok, keep=16, max_bytes=6000)
+        convs = [("", ())] * 6
+        reused = 0
+        for turn in range(600):
+            i = rng.randrange(len(convs))
+            text, plain = convs[i]
+            text += "".join(rng.choice(PIECES) for _ in range(rng.randint(1, 8)))
+            if rng.random() < 0.5:
+                plain = spans_of(text, rng)
+            if rng.random() < 0.05:
+                text, plain = "", ()
+            convs[i] = text, plain
+            with self.subTest(turn=turn):
+                self.assertEqual(enc.encode(text, plain), tok.encode(text, True, plain))
+                self.assertLessEqual(sum(map(enc.entry_bytes, enc.entries)), enc.max_bytes)
+            reused += enc.last_reused > 0
+        self.assertGreater(reused, 20)
+
+    def test_the_setting(self):
+        tok = ByteTokenizer()
+        template = ChatTemplate(ROOT / "serve/chat_template.jinja")
+        for value, want in (("", 0), ("0", 0), ("256", 256 << 20)):
+            with self.subTest(value=value), mock.patch.dict(os.environ, {"STRATA_PROMPT_ENCODER_MIB": value}):
+                self.assertEqual(Service(MockEngine(tok, "ok"), tok, template).prompts.max_bytes, want)
 
 
 class Served(unittest.TestCase):

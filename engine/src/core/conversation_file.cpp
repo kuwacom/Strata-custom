@@ -45,7 +45,9 @@ namespace strata::core {
 namespace {
 constexpr char kMagic[8] = {'S', 'T', 'R', 'S', 'E', 'S', 'S', '\x01'};
 constexpr char kEnd[8] = {'S', 'T', 'R', 'S', 'E', 'N', 'D', '\x01'};
-constexpr uint32_t kVersion = 1;
+constexpr uint32_t kVersion = 1, kSplitVersion = 2;
+constexpr size_t kArchBytes = 128;                               // v2: a stage's zero-padded backend:architecture
+constexpr size_t kFrameBytes = 3 * sizeof(uint64_t) + kArchBytes;   // v2: ordinal, architecture, size, checksum
 constexpr size_t kHeader = 64, kTrailer = 16;
 
 // Progress for a transfer: one report after every block that was handed to (or read from) the OS, whatever its size
@@ -555,6 +557,7 @@ public:
         if (fault_) { f_.close(); return false; }
         const size_t padded = f_.direct() ? (used_ + kAlign - 1) / kAlign * kAlign : used_;
         std::memset(buf_.get() + used_, 0, padded - used_);
+        if (!reserve_kept()) { f_.close(); return false; }
         bool ok = f_.write_all(buf_.get(), padded);
         if (ok && used_ && progress) (*progress)(total_, expected);   // the last, partial block
         ok = ok && (padded == used_ || f_.truncate(total_));
@@ -566,12 +569,19 @@ public:
     }
     std::optional<Ticker> progress;
     SessionPhase phase;
+    std::function<int(uint64_t next)> reserve;   // before each block: an errno value refuses to write its `next` bytes
     uint64_t expected = 0;
     int write_fault = 0, flush_fault = 0;   // tests: errno values injected at the first block write / the file flush
 private:
     void fail_with(int e) { fault_ = true; fault_kind_ = errno_kind(e); fault_msg_ = std::strerror(e); }
+    bool reserve_kept() {
+        const int e = reserve && used_ ? reserve(used_) : 0;
+        if (e) { fail_with(e); if (e == ENOSPC) fault_msg_ += " (the free-space reserve)"; }
+        return e == 0;
+    }
     bool drain() {
         if (write_fault) { fail_with(write_fault); return false; }
+        if (!reserve_kept()) return false;
         if (!f_.write_all(buf_.get(), used_)) return false;
         used_ = 0;
         if (progress) (*progress)(total_, expected);
@@ -820,12 +830,94 @@ bool has_stage_parts(const SavedConversation& s) {
     return false;
 }
 
-// header v1, little-endian: magic[8] version:u32 header_size:u32 model:u64 config:u64 payload:u64 reserved:u64[2]
+// ---- format v2, a layer split (adapted from PR #12190).  Each stage is one framed v1 payload with its own checksum; the
+// file's checksum covers the stage count and every frame's order, architecture, size and checksum.
+bool stages_agree(const SavedConversation& root) {
+    if (root.stage_images.empty() || root.stage_images.size() >= kMaxSessionStages || root.layer_lo != 0 ||
+        root.layer_hi <= 0) return false;
+    const auto same_prefix = [](const ConversationCheckpoint& a, const ConversationCheckpoint& b) {
+        return a.ids == b.ids && a.imgs == b.imgs;
+    };
+    int64_t hi = root.layer_hi;
+    for (const auto& p : root.stage_images) {
+        if (!p.stage_images.empty() || has_stage_parts(p) || p.geometry != root.geometry || p.layer_lo != hi ||
+            p.layer_hi <= hi || p.cvec != root.cvec || !same_prefix(p.live, root.live) ||
+            p.checkpoints.size() != root.checkpoints.size()) return false;
+#ifdef STRATA_WITH_LOOP
+        if (p.loop_key != root.loop_key) return false;
+#endif
+        for (size_t k = 0; k < p.checkpoints.size(); ++k)
+            if (!same_prefix(p.checkpoints[k], root.checkpoints[k])) return false;
+        hi = p.layer_hi;
+    }
+    return hi == root.geometry[1];   // n_layers (geometry_key): the last stage is there
+}
+
+bool valid_arches(const SessionFileIdentity& id, size_t count) {
+    return id.stage_arch.size() == count &&
+           std::all_of(id.stage_arch.begin(), id.stage_arch.end(), [](const std::string& s) {
+               return !s.empty() && s.size() < kArchBytes && s.find('\0') == std::string::npos;
+           });
+}
+
+void put_stages(Out& o, const SavedConversation& root, const SessionFileIdentity& id) {
+    o.u64(1 + root.stage_images.size());
+    for (size_t i = 0; o.ok && i <= root.stage_images.size(); ++i) {
+        const auto& part = i ? root.stage_images[i - 1] : root;
+        Out size;
+        put_payload(size, part);
+        if (size.overflow) { o.overflow = true; o.ok = false; return; }
+        o.u64(i);
+        char arch[kArchBytes]{};
+        std::memcpy(arch, id.stage_arch[i].data(), id.stage_arch[i].size());
+        o.raw(arch, sizeof arch);
+        o.u64(size.n);
+        SessionHasher hash(0);
+        if (o.f && o.ok) {
+            Out frame;
+            frame.f = o.f;
+            frame.hash = &hash;
+            put_payload(frame, part);
+            if (!frame.ok || frame.n != size.n) { o.ok = false; return; }
+        }
+        o.count(size.n);
+        o.u64(hash.digest());
+    }
+}
+
+bool get_stages(In& in, SavedConversation& root, const SessionFileIdentity& id) {
+    uint64_t count = 0;
+    if (!in.count(count, kFrameBytes, kMaxSessionStages)) return false;
+    if (count != in.limits.stage_limits.size() + 1) return in.fail("wrong stage count");
+    if (!valid_arches(id, (size_t) count)) return in.fail("missing device architecture");
+    root.stage_images.resize((size_t) count - 1);
+    for (size_t i = 0; i < count; ++i) {
+        const auto& lim = i ? in.limits.stage_limits[i - 1] : in.limits;
+        uint64_t ordinal = 0, bytes = 0, checksum = 0;
+        if (!in.u64(ordinal)) return false;
+        if (!lim.layer_range || !lim.geometry || ordinal != i) return in.fail("missing stage limits or wrong stage order");
+        char arch[kArchBytes], expected[kArchBytes]{};
+        std::memcpy(expected, id.stage_arch[i].data(), id.stage_arch[i].size());
+        if (!in.raw(arch, sizeof arch)) return false;
+        if (std::memcmp(arch, expected, sizeof arch) != 0) return in.fail("stage device architecture mismatch");
+        if (!in.u64(bytes)) return false;
+        if (bytes > in.left || in.left - bytes < 8 + (count - i - 1) * kFrameBytes) return in.fail("invalid stage size");
+        In frame{in.f, SessionHasher(0), bytes, in.error, lim};
+        if (!get_payload(frame, i ? root.stage_images[i - 1] : root)) { in.kind = frame.kind; return false; }
+        if (frame.left) return in.fail("unparsed stage bytes");
+        in.left -= bytes;
+        if (!in.u64(checksum)) return false;
+        if (checksum != frame.hash.digest()) return in.fail("stage checksum mismatch");
+    }
+    return stages_agree(root) || in.fail("inconsistent stages");
+}
+
+// header v1 (and v2), little-endian: magic[8] version:u32 header_size:u32 model:u64 config:u64 payload:u64 reserved:u64[2]
 // header_hash:u64 (session_hash64 of bytes 0..55, seed 0)
-void header_bytes(uint8_t* h, const SessionFileIdentity& id, uint64_t payload) {
+void header_bytes(uint8_t* h, const SessionFileIdentity& id, uint64_t payload, uint32_t version) {
     std::memset(h, 0, kHeader);
     std::memcpy(h, kMagic, 8);
-    const uint32_t version = kVersion, size = kHeader;
+    const uint32_t size = kHeader;
     std::memcpy(h + 8, &version, 4);
     std::memcpy(h + 12, &size, 4);
     std::memcpy(h + 16, &id.model, 8);
@@ -844,6 +936,7 @@ void SessionHasher::block(const uint8_t* p) {
 }
 
 void SessionHasher::update(const void* data, size_t n) {
+    if (n == 0) return;   // an empty buffer may have no address
     const uint8_t* p = static_cast<const uint8_t*>(data);
     total_ += n;
     if (npending_) {
@@ -1073,7 +1166,8 @@ uint64_t sat_add(uint64_t a, uint64_t b) { return a > UINT64_MAX - b ? UINT64_MA
 uint64_t sat_mul(uint64_t a, uint64_t b) { return a && b > UINT64_MAX / a ? UINT64_MAX : a * b; }
 } // namespace
 
-uint64_t session_read_max_file_bytes(const SessionReadLimits& l) {
+namespace {
+uint64_t stage_max_file_bytes(const SessionReadLimits& l) {
     const uint64_t open = UINT64_MAX;
     if (l.max_tokens == open || l.max_checkpoints == open || l.max_kv_layers == open) return l.max_file_bytes;
     for (uint64_t b : l.max_state_bytes) if (b == open) return l.max_file_bytes;
@@ -1093,6 +1187,16 @@ uint64_t session_read_max_file_bytes(const SessionReadLimits& l) {
     return std::min(n, l.max_file_bytes);
 }
 
+} // namespace
+
+uint64_t session_read_max_file_bytes(const SessionReadLimits& l) {
+    if (l.stage_limits.empty()) return stage_max_file_bytes(l);
+    constexpr uint64_t kPerStage = kFrameBytes + 16;   // the frame and the optional Loop key
+    uint64_t n = sat_add(stage_max_file_bytes(l), 8 + kPerStage);
+    for (const auto& part : l.stage_limits) n = sat_add(n, sat_add(stage_max_file_bytes(part), kPerStage));
+    return std::min(n, l.max_file_bytes);
+}
+
 uint64_t session_read_peak_bytes(uint64_t file_bytes) {
     const uint64_t segments = file_bytes / kBlock + 1;
     // the parsed image (about the payload), the read buffer, a page per buffer segment, the small vectors
@@ -1106,9 +1210,15 @@ bool write_impl(const std::string& path, const SavedConversation& image, const s
     st = {};
     st.error = SessionError::invalid;   // refusals before any disk access
     if (has_stage_parts(image)) { error = "session file: layer-split state cannot be saved"; return false; }
+    const bool split = !image.stage_images.empty();
+    if (split && (sources || !valid_arches(id, 1 + image.stage_images.size()) || !stages_agree(image))) {
+        error = "session file: incomplete or inconsistent layer-split stages";
+        return false;
+    }
     if (sources && !image.kv.empty()) { error = "session file: K/V given both in the image and as sources"; return false; }
     Out sizing;
-    put_payload(sizing, image, sources);
+    if (split) put_stages(sizing, image, id);
+    else put_payload(sizing, image, sources);
     if (sizing.overflow || sizing.n > UINT64_MAX - kHeader - kTrailer ||
         sizing.n + kHeader + kTrailer > (uint64_t) std::numeric_limits<size_t>::max()) {
         error = "session file: the state is too large for this build";
@@ -1116,9 +1226,14 @@ bool write_impl(const std::string& path, const SavedConversation& image, const s
     }
     const uint64_t payload = sizing.n, total = kHeader + payload + kTrailer;
     st.error = SessionError::io;
+    const auto disk_free = [&](uint64_t& n) {
+        if (!opt.free_bytes) return free_space(path, n);
+        n = opt.free_bytes();
+        return true;
+    };
     if (opt.min_free_bytes) {
         uint64_t avail = 0;
-        if (!free_space(path, avail)) { error = "session file: cannot read the free disk space for " + path; return false; }
+        if (!disk_free(avail)) { error = "session file: cannot read the free disk space for " + path; return false; }
         if (avail < total || avail - total < opt.min_free_bytes) {
             st.error = SessionError::storage;
             error = "session file: not enough disk space (" + std::to_string(total >> 20) + " MiB plus a reserve of " +
@@ -1142,16 +1257,26 @@ bool write_impl(const std::string& path, const SavedConversation& image, const s
     f.expected = total;
     if (f.progress) (*f.progress)(0, total);   // the temporary file exists: the transfer starts
     const std::function<int(const char*)>* fault = opt.fault ? &opt.fault : nullptr;
+    if (opt.hold_free_bytes || opt.cancel)
+        f.reserve = [&](uint64_t next) -> int {
+            if (opt.cancel && opt.cancel()) return ECANCELED;
+            if (!opt.hold_free_bytes) return 0;
+            if (const int e = injected(fault, "reserve")) return e;
+            uint64_t avail = 0;
+            if (!disk_free(avail)) return EIO;
+            return avail < next || avail - next < opt.min_free_bytes ? ENOSPC : 0;
+        };
     f.write_fault = injected(fault, "write");
     f.flush_fault = injected(fault, "file_flush");
     uint8_t h[kHeader];
-    header_bytes(h, id, payload);
+    header_bytes(h, id, payload, split ? kSplitVersion : kVersion);
     bool ok = f.write(h, kHeader);
     SessionHasher hash(0);
     Out out;
     out.f = &f;
     out.hash = &hash;
-    if (ok) put_payload(out, image, sources);
+    if (ok && split) put_stages(out, image, id);
+    else if (ok) put_payload(out, image, sources);
     ok = ok && out.ok && out.n == payload;
     if (ok) {
         const uint64_t ph = hash.digest();
@@ -1280,7 +1405,10 @@ bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConv
     std::memcpy(&r0, h + 40, 8); std::memcpy(&r1, h + 48, 8); std::memcpy(&hh, h + 56, 8);
     if (std::memcmp(h, kMagic, 8) != 0) { error = "session file: not a Strata session file (magic)"; return false; }
     if (hh != session_hash64(h, 56, 0)) { error = "session file: header checksum mismatch"; return false; }
-    if (version != kVersion) { error = "session file: unsupported version " + std::to_string(version); return false; }
+    if (version != (limits.stage_limits.empty() ? kVersion : kSplitVersion)) {
+        error = "session file: unsupported version " + std::to_string(version);
+        return false;
+    }
     if (hsize != kHeader || r0 || r1) { error = "session file: invalid header fields"; return false; }
     if (model != id.model) { error = "session file: saved with another model (model fingerprint differs)"; return false; }
     if (config != id.config) { error = "session file: saved with another engine configuration (config fingerprint differs)"; return false; }
@@ -1299,7 +1427,10 @@ bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConv
     }
     SavedConversation parsed;
     In in{&f, SessionHasher(0), payload, error, limits};
-    if (!get_payload(in, parsed)) { st.error = in.kind; return false; }
+    if (!(version == kSplitVersion ? get_stages(in, parsed, id) : get_payload(in, parsed))) {
+        st.error = in.kind;
+        return false;
+    }
     if (in.left) { error = "session file: payload has " + std::to_string(in.left) + " unparsed bytes"; return false; }
     uint8_t t[kTrailer];
     if (!f.read(t, kTrailer)) { st.error = f.kind(); error = "session file: trailer read error: " + f.error(); return false; }

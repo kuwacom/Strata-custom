@@ -5718,8 +5718,11 @@ class Service:
             # one kept prompt per conversation the engine's cache can hold (--conversation-cache-slots); the
             # encoder's own default without that setting
             slots = conversation_slots(engine)
-            self.prompts = PromptEncoder(tokenizer, keep=slots) if slots is not None and slots > 0 \
-                else PromptEncoder(tokenizer)
+            # STRATA_PROMPT_ENCODER_MIB (opt-in; unset, empty or 0: no limit): also bounds those kept prompts by
+            # size.  Only this Python copy: the engine's conversations are not touched.
+            max_bytes = max(0, int(os.environ.get("STRATA_PROMPT_ENCODER_MIB") or 0)) << 20
+            keep = {"keep": slots} if slots is not None and slots > 0 else {}
+            self.prompts = PromptEncoder(tokenizer, max_bytes=max_bytes, **keep)
 
     def set_family(self, family: str | None) -> None:
         """The model family (None: the Qwen form this server was written for)."""

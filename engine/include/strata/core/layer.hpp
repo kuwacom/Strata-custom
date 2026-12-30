@@ -360,6 +360,8 @@ uint64_t qsa_kv_host_bytes();
 uint64_t qsa_state_host_bytes(const ModelGeometry& g, int64_t max_cells, int64_t ring_cells = 0);
 /// Currently pinned host bytes across lazy streamed states (0 when STRATA_KV_HOST_LAZY is off).
 uint64_t qsa_kv_host_lazy_pinned_bytes();
+/// Bytes that qsa_kv_host_ensure(cells) would pin beyond what every lazy host copy holds (0: none is lazy).
+uint64_t qsa_kv_host_grow_bytes(int64_t cells);
 /// STRATA_KV_HOST_LAZY=1 (opt-in, Linux): pin the streamed states' host copies up to `cells` (whole steps, grows only).
 bool qsa_kv_host_ensure(int64_t cells);
 /// Enable/disable lazy host KV pinning programmatically on Linux (honors explicit STRATA_KV_HOST_LAZY=0/1 first).
@@ -377,6 +379,22 @@ uint64_t qsa_kv_host_shrinkable(int64_t cells);
 /// Unregisters and remaps host KV pages past `cells` on all lazy states. Every device reading them must be quiet.
 /// Returns reclaimed bytes (>= 0), or -1 if re-pinning a split head failed (caller must abort cleanly).
 int64_t qsa_kv_host_shrink(int64_t cells);
+/// STRATA_KV_HOST_LAZY_SLOTS=1: the calls above for one session, named by its states' `host_cpu_base` (all stages and its
+/// drafter).  A base that has no lazy host copy is skipped.  Collect the bases at each call: nothing here is cached.
+/// The fewest cells pinned in any of them (INT64_MAX when none is lazy).
+int64_t qsa_kv_host_pinned_cells(const std::vector<const uint8_t*>& bases);
+/// Bytes that pinning them up to `cells` adds.
+uint64_t qsa_kv_host_grow_bytes(const std::vector<const uint8_t*>& bases, int64_t cells);
+/// Pins all of them up to `cells`, or changes nothing and returns false.
+bool qsa_kv_host_ensure(const std::vector<const uint8_t*>& bases, int64_t cells);
+/// Bytes that qsa_kv_host_shrink(bases, cells) gives back (whole registrations only).
+uint64_t qsa_kv_host_shrinkable(const std::vector<const uint8_t*>& bases, int64_t cells);
+/// Gives back the registrations wholly past `cells`; never pins.  Every device must be quiet.  Returns the bytes, or -1
+/// when the driver refused an unregistration (qsa_kv_host_fault).
+int64_t qsa_kv_host_shrink(const std::vector<const uint8_t*>& bases, int64_t cells);
+/// What went wrong pinning or unpinning a lazy host copy, other than a lack of memory: the engine must stop (a part that
+/// could not be unpinned keeps its pages).  nullptr: nothing has; a refused qsa_kv_host_ensure was out of memory.
+const char* qsa_kv_host_fault();
 /// Plan v0.3 P7: store K/V as INT8 with FP16 scales per 64 values (half the VRAM of FP16). Set before sizing and
 /// initializing the session; default off until gate G-C accepts it.
 memory::KvFormat qsa_storage_format();

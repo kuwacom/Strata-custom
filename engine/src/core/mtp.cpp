@@ -527,6 +527,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     if (shared == nullptr) {
         native_experts_ = false;
         q4s_experts_ = false;
+        external_expert_file_.clear();
         expert_layout_ = strata::kernels::NativeExpertLayout{};
         expert_blob_bytes_ = strata::kernels::cpu::BLOB;
         std::string strata_file;
@@ -610,9 +611,11 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         if (q4s_experts_) {
             strata::artifact::StrataFileReader sr;
             std::string serr;
+            external_expert_file_ = strata_file;
             if (!sr.open(strata_file, serr)) {
                 // Allow relative strata_file paths resolved against rt_dir
-                if (!sr.open(rt_dir + "/" + strata_file, serr)) {
+                external_expert_file_ = rt_dir + "/" + strata_file;
+                if (!sr.open(external_expert_file_, serr)) {
                     err = "mtp: cannot open Q4S MTP.strata (" + strata_file + "): " + serr;
                     return false;
                 }
@@ -2778,7 +2781,7 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
     const Clock::time_point t0 = Clock::now();
     const int64_t HCN = g_->hc * g_->n_embd;
     // cells the window can never reach again need no K/V
-    const int64_t first_needed = this->first_needed();
+    const int64_t first_needed = first_built();
     // E-4: every group's token / step / position records uploaded at once; each group is then device copies and a
     // graph on the one stream, with a single sync at the end (a group of <= max_t rows used to be staged in mapped
     // memory and synced before the next: ~5,500 host round trips on a 32K prompt).  The same work in the same
